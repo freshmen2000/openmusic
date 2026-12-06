@@ -50,3 +50,31 @@ def test_helpers():
     assert fmt_duration(None) == "0:00"
     assert caption_for("t", "Unknown") == "t"
     assert caption_for("t", "p") == "p — t"
+
+
+# --- pick_best_song: выбор релиза из YouTube Music ---
+from tracks import pick_best_song  # noqa: E402
+
+SONGS = [
+    {"id": "karaoke", "title": "Рапапам (Karaoke Version)", "artist": "Karaoke Hits", "duration": 300},
+    {"id": "orig", "title": "Рапапам", "artist": "MiyaGi, Эндшпиль, 9 Грамм", "duration": 335},
+    {"id": "other", "title": "Патрон", "artist": "MiyaGi", "duration": 225},
+]
+
+
+def test_pick_best_song_prefers_matching_artist():
+    assert pick_best_song(SONGS, "MiyaGi & Эндшпиль", "Рапапам")["id"] == "orig"
+
+
+def test_pick_best_song_requires_title_match():
+    assert pick_best_song(SONGS, "MiyaGi", "Совсем другая песня") is None
+
+
+def test_pick_best_song_ignores_punctuation_and_case():
+    songs = [{"id": "x", "title": "Bad Guy", "artist": "Billie Eilish", "duration": 194}]
+    assert pick_best_song(songs, "billie eilish", "bad guy!")["id"] == "x"
+
+
+def test_pick_best_song_respects_duration():
+    songs = [{"id": "long", "title": "Mix", "artist": "DJ", "duration": 4000}]
+    assert pick_best_song(songs, "DJ", "Mix", max_duration=1800) is None

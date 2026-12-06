@@ -4,6 +4,7 @@ import os
 import random
 import tempfile
 from collections import defaultdict
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import yt_dlp
@@ -15,9 +16,14 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BotCommand,
     CallbackQuery,
+    ChosenInlineResult,
     FSInputFile,
     InlineKeyboardMarkup,
+    InlineQuery,
+    InlineQueryResultArticle,
+    InlineQueryResultCachedAudio,
     InputMediaAudio,
+    InputTextMessageContent,
     KeyboardButton,
     Message,
     ReplyKeyboardMarkup,
@@ -47,7 +53,8 @@ from database import (
 )
 from downloader import MAX_DURATION, Downloader, TooLongError
 from ops import AdminAlertHandler, RateLimiter
-from tracks import caption_for, extract_title_performer, fmt_duration, pick_best
+from tracks import caption_for, extract_title_performer, fmt_duration, pick_best, pick_best_song
+from ytmusic import search_songs_sync
 from music_api import get_similar_artists, get_similar_tracks
 from recognizer import find_lyrics_url, genius_token, recognize_file, search_by_lyrics
 
@@ -57,7 +64,12 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 MAX_WORKERS = int(os.getenv("MAX_WORKERS", "2"))
 MAX_FILE_SIZE = 50 * 1024 * 1024  # лимит Telegram Bot API
 MAX_PLAY_TRACKS = 50  # сколько треков максимум отправлять за раз в «Воспроизвести»
-VERSION = "1.4"
+VERSION = "1.5"
+
+# Таймауты, чтобы бот не молчал, если YouTube завис
+SEARCH_TIMEOUT = 25      # поиск на YouTube / YouTube Music, сек
+DOWNLOAD_TIMEOUT = 240   # скачивание и конвертация одного трека, сек
+RECOGNIZE_TIMEOUT = 45   # распознавание Shazam, сек
 
 # Лимиты на пользователя в минуту (админы без лимитов)
 download_limiter = RateLimiter(int(os.getenv("LIMIT_DOWNLOADS_PER_MIN", "10")), 60)
@@ -77,6 +89,18 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger(__name__)
+
+# Логи в файл: переживают пересоздание контейнера при деплое
+LOG_DIR = Path(os.getenv("LOG_DIR") or Path(os.getenv("DB_PATH", "data/cache.db")).parent / "logs")
+try:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    _file_handler = RotatingFileHandler(
+        LOG_DIR / "bot.log", maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8"
+    )
+    _file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    logging.getLogger().addHandler(_file_handler)
+except OSError as e:
+    logger.warning("Логи в файл недоступны (%s), пишу только в stdout", e)
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -99,6 +123,10 @@ async def rate_limited(message: Message, user_id: int, limiter: RateLimiter, wha
 
 # Состояние в памяти (сбрасывается при рестарте — это допустимо)
 search_cache: dict[int, list] = {}          # chat_id -> результаты поиска
+search_source: dict[int, str] = {}          # chat_id -> "ytm" (релизы) или "yt" (обычный YouTube)
+last_query: dict[int, str] = {}             # chat_id -> последний поисковый запрос
+# video_id -> (название, исполнитель) из YouTube Music: точнее, чем разбор заголовка ролика
+known_meta: dict[str, tuple[str, str]] = {}
 last_results_message: dict[int, int] = {}   # chat_id -> id сообщения с результатами
 rec_cache: dict[int, list[str]] = {}        # user_id -> последние рекомендации
 found_cache: dict[int, list[str]] = {}      # user_id -> запросы «исполнитель название» из Genius/Shazam
@@ -119,6 +147,15 @@ BTN_RECOGNIZE = "🎤 Узнать песню"
 
 # Telegram отдаёт ботам файлы до 20 МБ
 MAX_RECOGNIZE_FILE = 20 * 1024 * 1024
+
+# Inline-режим: файл трека сначала загружается в служебный чат (по умолчанию —
+# личка первого админа, сообщение сразу удаляется), чтобы получить file_id
+STORAGE_CHAT_ID = int(os.getenv("STORAGE_CHAT_ID") or (min(ADMIN_IDS) if ADMIN_IDS else 0))
+inline_limiter = RateLimiter(int(os.getenv("LIMIT_INLINE_PER_MIN", "40")), 60)
+
+
+class TooBigError(Exception):
+    """Файл больше лимита Telegram (50 МБ)."""
 
 
 class NewPlaylist(StatesGroup):
@@ -144,13 +181,37 @@ def get_main_keyboard() -> ReplyKeyboardMarkup:
 # --- Поиск и метаданные ---
 
 def search_youtube_sync(query: str, limit: int = MAX_RESULTS) -> list:
-    ydl_opts = {"quiet": True, "extract_flat": True, "no_warnings": True}
+    ydl_opts = {"quiet": True, "extract_flat": True, "no_warnings": True, "socket_timeout": 15}
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
         return [e for e in (info.get("entries") or []) if e and e.get("id")]
 
 
-def build_keyboard(results: list, page: int) -> InlineKeyboardMarkup:
+async def search_youtube(query: str, limit: int = MAX_RESULTS) -> list:
+    """Обычный YouTube (клипы, лайвы, каверы). TimeoutError — если не ответил вовремя."""
+    return await asyncio.wait_for(asyncio.to_thread(search_youtube_sync, query, limit), SEARCH_TIMEOUT)
+
+
+def remember_meta(songs: list[dict]):
+    if len(known_meta) > 5000:
+        known_meta.clear()
+    for s in songs:
+        if s.get("source") == "ytm":
+            known_meta[s["id"]] = (s["title"][:64], (s["artist"] or "Unknown")[:64])
+
+
+async def search_releases(query: str, limit: int = 20) -> list[dict]:
+    """Релизы из YouTube Music. Пустой список — если ничего нет или сервис недоступен."""
+    try:
+        songs = await asyncio.wait_for(asyncio.to_thread(search_songs_sync, query, limit), SEARCH_TIMEOUT)
+    except TimeoutError:
+        logger.warning("YouTube Music search timeout for %r", query)
+        return []
+    remember_meta(songs)
+    return songs
+
+
+def build_keyboard(results: list, page: int, source: str = "yt") -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     start = page * PAGE_SIZE
     end = start + PAGE_SIZE
@@ -160,6 +221,8 @@ def build_keyboard(results: list, page: int) -> InlineKeyboardMarkup:
     for item in results[start:end]:
         duration = item.get("duration") or 0
         title = item.get("title") or "Без названия"
+        if item.get("source") == "ytm" and item.get("artist"):
+            title = f"{item['artist']} — {title}"
         mark = "⛔ " if duration and duration > MAX_DURATION else ""
         text = f"{mark}{fmt_duration(duration)} | {title}"
         if len(text) > 60:
@@ -177,8 +240,20 @@ def build_keyboard(results: list, page: int) -> InlineKeyboardMarkup:
         builder.button(text="▶", callback_data=f"page:{page + 1}")
         nav += 1
 
-    builder.adjust(*rows, nav)
+    # Переключатель источника: релизы ↔ обычный YouTube
+    if source == "ytm":
+        builder.button(text="📺 Клипы, лайвы, ремиксы (YouTube)", callback_data="src:yt")
+    else:
+        builder.button(text="🎵 Релизные версии (YouTube Music)", callback_data="src:ytm")
+
+    builder.adjust(*rows, nav, 1)
     return builder.as_markup()
+
+
+RESULTS_TITLE = {
+    "ytm": "🎵 Релизы (как в Spotify и Яндекс Музыке):",
+    "yt": "📺 Результаты с YouTube:",
+}
 
 
 # --- Вспомогательное ---
@@ -239,8 +314,11 @@ async def send_tracks(message: Message, tracks: list) -> int:
     return len(cached)
 
 
-async def handle_search(message: Message, user_id: int, query: str):
-    """message — сообщение, в чат которого отвечаем."""
+async def handle_search(message: Message, user_id: int, query: str, source: str = "ytm"):
+    """message — сообщение, в чат которого отвечаем.
+
+    source="ytm" — сначала релизы из YouTube Music, если их нет — обычный YouTube.
+    """
     query = query.strip()
     if len(query) < 2:
         await message.answer("Слишком короткий запрос.")
@@ -258,19 +336,31 @@ async def handle_search(message: Message, user_id: int, query: str):
             pass
 
     await bot.send_chat_action(chat_id, "typing")
-    try:
-        results = await asyncio.to_thread(search_youtube_sync, query)
-    except Exception:
-        logger.exception("search failed")
-        await message.answer("Поиск сейчас не работает, попробуйте позже.")
-        return
+    results: list = []
+    if source == "ytm":
+        results = await search_releases(query)
+        if not results:
+            source = "yt"
+    if source == "yt":
+        try:
+            results = await search_youtube(query)
+        except TimeoutError:
+            logger.warning("YouTube search timeout for %r", query)
+            await message.answer("⏳ YouTube долго не отвечает. Попробуйте ещё раз через минуту.")
+            return
+        except Exception:
+            logger.exception("search failed")
+            await message.answer("Поиск сейчас не работает, попробуйте позже.")
+            return
 
     if not results:
         await message.answer("Ничего не найдено.")
         return
 
     search_cache[chat_id] = results
-    sent = await message.answer("Результаты:", reply_markup=build_keyboard(results, 0))
+    search_source[chat_id] = source
+    last_query[chat_id] = query
+    sent = await message.answer(RESULTS_TITLE[source], reply_markup=build_keyboard(results, 0, source))
     last_results_message[chat_id] = sent.message_id
 
 
@@ -489,7 +579,7 @@ async def handle_recording(message: Message, state: FSMContext):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "input"
             await bot.download(media, destination=src)
-            song = await recognize_file(src)
+            song = await asyncio.wait_for(recognize_file(src), RECOGNIZE_TIMEOUT)
     except Exception:
         logger.exception("recognition error")
         await status.edit_text("❌ Сервис распознавания сейчас недоступен. Попробуйте позже.")
@@ -554,8 +644,21 @@ async def handle_page(callback: CallbackQuery):
     page = int(callback.data.split(":")[1])
     max_page = (len(results) - 1) // PAGE_SIZE
     page = min(max(page, 0), max_page)
-    await callback.message.edit_text("Результаты:", reply_markup=build_keyboard(results, page))
+    source = search_source.get(chat_id, "yt")
+    await callback.message.edit_text(
+        RESULTS_TITLE[source], reply_markup=build_keyboard(results, page, source)
+    )
     await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("src:"))
+async def switch_source(callback: CallbackQuery):
+    query = last_query.get(callback.message.chat.id)
+    if not query:
+        await callback.answer("Результаты устарели. Повторите поиск.")
+        return
+    await callback.answer()
+    await handle_search(callback.message, callback.from_user.id, query, source=callback.data.split(":")[1])
 
 
 @dp.callback_query(F.data.startswith("rec:"))
@@ -814,6 +917,75 @@ async def make_cover(thumb_path: str | None) -> str | None:
     return cover
 
 
+async def fetch_track(video_id: str, chat_id: int, reply_markup=None) -> tuple[dict, Message | None]:
+    """Скачивает трек и отправляет его в chat_id, сохраняет file_id в кэш.
+
+    Возвращает (запись кэша, отправленное сообщение). Если трек уже в кэше
+    (например, его только что скачал другой пользователь) — ничего не отправляет
+    и возвращает (запись, None). Ошибки: TooLongError, TooBigError, TimeoutError,
+    yt_dlp DownloadError.
+    """
+    lock = _video_locks[video_id]
+    file_path = None
+    extra_files: list[str] = []  # обложки, которые надо удалить
+    try:
+        async with lock:
+            cached = await get_cached(video_id)
+            if cached:
+                return cached, None
+
+            file_path, info = await asyncio.wait_for(
+                await downloader.add_task(video_id), DOWNLOAD_TIMEOUT
+            )
+            thumb = info.get("_thumb_path")
+            if thumb:
+                extra_files.append(thumb)
+            if os.path.getsize(file_path) > MAX_FILE_SIZE:
+                raise TooBigError(video_id)
+
+            title, performer = known_meta.get(video_id) or extract_title_performer(info)
+            cover = await make_cover(thumb)
+            if cover:
+                extra_files.append(cover)
+            sent = await bot.send_audio(
+                chat_id,
+                audio=FSInputFile(file_path),
+                thumbnail=FSInputFile(cover) if cover else None,
+                title=title,
+                performer=performer,
+                duration=int(info.get("duration") or 0),
+                caption=caption_for(title, performer),
+                reply_markup=reply_markup,
+                disable_notification=reply_markup is None,
+            )
+            await save_cache(
+                video_id=video_id,
+                file_id=sent.audio.file_id,
+                title=title,
+                performer=performer,
+                duration=sent.audio.duration or 0,
+            )
+            return await get_cached(video_id), sent
+    finally:
+        for path in [file_path, *extra_files]:
+            if path and os.path.exists(path):
+                os.remove(path)
+        if not lock.locked():
+            _video_locks.pop(video_id, None)
+
+
+def download_error_text(error: Exception) -> str:
+    if isinstance(error, TooLongError):
+        return f"❌ Слишком длинное видео или прямой эфир (лимит {MAX_DURATION // 60} мин)."
+    if isinstance(error, TooBigError):
+        return "❌ Файл слишком большой (лимит Telegram — 50 МБ)."
+    if isinstance(error, TimeoutError):
+        return "⏳ YouTube слишком долго отдаёт трек. Попробуйте ещё раз или другой вариант."
+    if isinstance(error, yt_dlp.utils.DownloadError):
+        return "❌ YouTube не отдал этот трек. Попробуйте другой вариант."
+    return "❌ Что-то пошло не так. Попробуйте ещё раз позже."
+
+
 async def deliver_track(message: Message, user_id: int, video_id: str) -> bool | None:
     """Отправляет трек в чат (из кэша или со скачиванием).
 
@@ -832,74 +1004,27 @@ async def deliver_track(message: Message, user_id: int, video_id: str) -> bool |
 
     queue_note = f" (в очереди: {downloader.pending})" if downloader.pending else ""
     status_msg = await message.answer(f"⏳ Скачиваю трек...{queue_note}")
-
-    lock = _video_locks[video_id]
-    file_path = None
-    extra_files: list[str] = []  # обложки, которые надо удалить
     try:
-        async with lock:
-            # Пока ждали блокировку, трек мог скачать другой пользователь
-            cached = await get_cached(video_id)
-            if cached:
-                await send_cached_audio(message, cached)
-                title, performer = cached["title"], cached["performer"]
-            else:
-                file_path, info = await (await downloader.add_task(video_id))
-                thumb = info.get("_thumb_path")
-                if thumb:
-                    extra_files.append(thumb)
-
-                if os.path.getsize(file_path) > MAX_FILE_SIZE:
-                    await status_msg.edit_text("❌ Файл слишком большой (лимит 50 МБ).")
-                    return False
-
-                title, performer = extract_title_performer(info)
-                cover = await make_cover(thumb)
-                if cover:
-                    extra_files.append(cover)
-                sent = await message.answer_audio(
-                    audio=FSInputFile(file_path),
-                    thumbnail=FSInputFile(cover) if cover else None,
-                    title=title,
-                    performer=performer,
-                    duration=int(info.get("duration") or 0),
-                    caption=caption_for(title, performer),
-                    reply_markup=track_keyboard(video_id),
-                )
-                await save_cache(
-                    video_id=video_id,
-                    file_id=sent.audio.file_id,
-                    title=title,
-                    performer=performer,
-                    duration=sent.audio.duration or 0,
-                )
-
-        await add_to_history(user_id, video_id, title, performer)
+        cached, sent = await fetch_track(video_id, message.chat.id, track_keyboard(video_id))
+        if sent is None:  # успел скачать кто-то другой
+            await send_cached_audio(message, cached)
+        await add_to_history(user_id, video_id, cached["title"], cached["performer"])
         try:
             await status_msg.delete()
         except Exception:
             pass
         return True
-
-    except TooLongError:
-        await status_msg.edit_text(
-            f"❌ Слишком длинное видео или прямой эфир (лимит {MAX_DURATION // 60} мин)."
-        )
-    except yt_dlp.utils.DownloadError:
-        logger.exception("yt-dlp error for %s", video_id)
-        await status_msg.edit_text("❌ YouTube не отдал этот трек. Попробуйте другой вариант.")
-    except Exception:
-        logger.exception("download error for %s", video_id)
+    except Exception as e:
+        if isinstance(e, (TooLongError, TooBigError)):
+            pass
+        elif isinstance(e, TimeoutError):
+            logger.warning("download timeout for %s", video_id)
+        else:
+            logger.exception("download error for %s", video_id)
         try:
-            await status_msg.edit_text("❌ Что-то пошло не так. Попробуйте ещё раз позже.")
+            await status_msg.edit_text(download_error_text(e))
         except Exception:
             pass
-    finally:
-        for path in [file_path, *extra_files]:
-            if path and os.path.exists(path):
-                os.remove(path)
-        if not lock.locked():
-            _video_locks.pop(video_id, None)
     return False
 
 
@@ -915,23 +1040,143 @@ async def handle_download(callback: CallbackQuery):
 
 
 async def auto_deliver(message: Message, user_id: int, query: str, artist: str, title: str):
-    """Находит лучшую версию песни на YouTube и сразу присылает трек.
+    """Находит песню и сразу присылает трек.
 
-    Если ничего подходящего не нашлось — показывает обычный список результатов.
+    Сначала релиз из YouTube Music (чистая студийная запись), если его нет —
+    лучшая версия с обычного YouTube. Если ничего не подошло — список результатов.
     """
     await bot.send_chat_action(message.chat.id, "upload_voice")
-    try:
-        results = await asyncio.to_thread(search_youtube_sync, query, 8)
-    except Exception:
-        logger.exception("auto search failed")
-        results = []
-    best = pick_best(results, artist, title, MAX_DURATION) if results else None
+    best = pick_best_song(await search_releases(query, 10), artist, title, MAX_DURATION)
+    if not best:
+        try:
+            results = await search_youtube(query, 8)
+        except Exception as e:
+            logger.warning("auto search failed for %r: %s", query, e)
+            results = []
+        best = pick_best(results, artist, title, MAX_DURATION) if results else None
     if not best:
         await handle_search(message, user_id, query)
         return
     # False — не скачалось: показываем список; None — лимит: ничего не делаем
     if await deliver_track(message, user_id, best["id"]) is False:
         await handle_search(message, user_id, query)
+
+
+# --- Inline-режим: @бот название — в любом чате ---
+
+def _inline_title(item: dict) -> tuple[str, str]:
+    """(название, исполнитель) для результата поиска любого источника."""
+    if item.get("source") == "ytm":
+        return item["title"], item.get("artist") or ""
+    title, performer = extract_title_performer(item)
+    return title, ("" if performer == "Unknown" else performer)
+
+
+def _loading_keyboard() -> InlineKeyboardMarkup:
+    # Клавиатура обязательна: без неё Telegram не пришлёт inline_message_id
+    builder = InlineKeyboardBuilder()
+    builder.button(text="⏳ Загружаю трек...", callback_data="noop")
+    return builder.as_markup()
+
+
+def build_inline_article(item: dict) -> InlineQueryResultArticle:
+    """Результат inline для ещё не скачанного трека: при выборе — «⏳ Загружаю…», потом аудио."""
+    vid = item["id"]
+    duration = item.get("duration") or 0
+    title, artist = _inline_title(item)
+    name = f"{artist} — {title}" if artist else title
+    details = [fmt_duration(duration)] if duration else []
+    if item.get("album"):
+        details.append(item["album"])
+    return InlineQueryResultArticle(
+        id=f"d_{vid}",
+        title=name[:100],
+        description=("⬇️ " + " · ".join(details))[:100],
+        thumbnail_url=item.get("thumb") or f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
+        input_message_content=InputTextMessageContent(message_text=f"⏳ Загружаю: {name}"[:4000]),
+        reply_markup=_loading_keyboard(),
+    )
+
+
+@dp.inline_query()
+async def inline_search(query: InlineQuery):
+    text = query.query.strip()
+    user_id = query.from_user.id
+    results = []
+
+    if len(text) < 2:
+        # Пустой запрос — недавно слушали (только то, что уже в кэше)
+        for t in await get_recent_history(user_id, limit=10):
+            cached = await get_cached(t["video_id"])
+            if cached:
+                results.append(InlineQueryResultCachedAudio(id=f"c_{t['video_id']}", audio_file_id=cached["file_id"]))
+        await query.answer(results, cache_time=10, is_personal=True)
+        return
+
+    if user_id not in ADMIN_IDS and inline_limiter.check(user_id):
+        await query.answer([], cache_time=5, is_personal=True)
+        return
+
+    items = await search_releases(text, 10)
+    if not items:
+        try:
+            items = await search_youtube(text, 10)
+        except Exception as e:
+            logger.warning("inline search failed for %r: %s", text, e)
+            items = []
+
+    for item in items:
+        vid = item["id"]
+        duration = item.get("duration") or 0
+        if duration and duration > MAX_DURATION:
+            continue
+        cached = await get_cached(vid)
+        if cached:
+            results.append(InlineQueryResultCachedAudio(id=f"c_{vid}", audio_file_id=cached["file_id"]))
+            continue
+        if not STORAGE_CHAT_ID:
+            continue  # без служебного чата загрузить новый трек в inline нельзя
+        results.append(build_inline_article(item))
+    await query.answer(results[:20], cache_time=60)
+
+
+@dp.chosen_inline_result(F.result_id.startswith("d_"))
+async def inline_chosen(chosen: ChosenInlineResult):
+    """Пользователь выбрал ещё не скачанный трек: качаем и подменяем текст на аудио."""
+    video_id = chosen.result_id[2:]
+    msg_id = chosen.inline_message_id
+    user_id = chosen.from_user.id
+    if not msg_id:
+        return
+
+    if user_id not in ADMIN_IDS and download_limiter.check(user_id):
+        await bot.edit_message_text(inline_message_id=msg_id, text="⏳ Слишком много загрузок. Попробуйте через минуту.")
+        return
+    try:
+        cached, sent = await fetch_track(video_id, STORAGE_CHAT_ID)
+        if sent is not None:
+            try:  # file_id остаётся рабочим и после удаления служебного сообщения
+                await sent.delete()
+            except Exception:
+                pass
+        await bot.edit_message_media(
+            inline_message_id=msg_id,
+            media=InputMediaAudio(
+                media=cached["file_id"],
+                title=cached["title"],
+                performer=cached["performer"],
+                duration=cached["duration"],
+            ),
+        )
+        await add_to_history(user_id, video_id, cached["title"], cached["performer"])
+        await log_activity(user_id)
+    except Exception as e:
+        if not isinstance(e, (TooLongError, TooBigError, TimeoutError)):
+            logger.exception("inline download error for %s", video_id)
+        try:
+            await bot.edit_message_text(inline_message_id=msg_id, text=download_error_text(e))
+        except Exception:
+            pass
 
 
 async def notify_admins(text: str):
@@ -945,7 +1190,7 @@ async def notify_admins(text: str):
 async def cleanup_limiters():
     while True:
         await asyncio.sleep(600)
-        for limiter in (download_limiter, recognize_limiter, search_limiter):
+        for limiter in (download_limiter, recognize_limiter, search_limiter, inline_limiter):
             limiter.cleanup()
 
 

@@ -38,6 +38,14 @@
 - `auto_deliver` → `search_youtube_sync(query, 8)` → `pick_best` → `deliver_track`. Если подходящей версии нет или скачивание не удалось — обычный список результатов.
 - `deliver_track` — общая логика отправки трека (кэш, блокировка по video_id, скачивание), используется и кнопками `dl:`.
 
+### ytmusic.py
+- `search_songs_sync(query, limit)` — `YTMusic().search(filter="songs")` → `parse_songs` → `{id, title, artist, album, duration, thumb, source="ytm"}`. Ошибки → `[]` (бот уходит на обычный YouTube).
+- В bot.py: `search_releases` (таймаут), `known_meta[video_id]` — точные название/исполнитель для подписи и кэша.
+
+### Inline-режим
+- `inline_query`: релизы (или YouTube) → кэшированные треки — `InlineQueryResultCachedAudio`, остальные — `InlineQueryResultArticle` с клавиатурой «⏳» (без клавиатуры Telegram не присылает `inline_message_id`).
+- `chosen_inline_result` (`d_<video_id>`): `fetch_track` → аудио в `STORAGE_CHAT_ID` (сообщение удаляется, file_id остаётся) → `editMessageMedia(inline_message_id)`.
+
 ### music_api.py
 - Deezer без ключа: `get_similar_artists` (рекомендации), `get_similar_tracks` (кнопка 🔁: `/search/track` → `/artist/{id}/radio`, запасной путь — топ-треки похожих исполнителей), `pick_varied` — не больше 2 треков от исполнителя.
 

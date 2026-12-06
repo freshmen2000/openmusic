@@ -79,3 +79,37 @@ def pick_best(results: list, artist: str, title: str, max_duration: int = 1800) 
         if score > best_score:
             best, best_score = item, score
     return best
+
+
+def _tokens(text: str) -> set[str]:
+    """Слова без регистра и знаков препинания (для сравнения названий)."""
+    cleaned = "".join(ch.lower() if ch.isalnum() else " " for ch in text or "")
+    return {w for w in cleaned.split() if len(w) > 1}
+
+
+def _overlap(needle: str, haystack: str) -> float:
+    """Доля слов needle, найденных в haystack (0..1)."""
+    words = _tokens(needle)
+    if not words:
+        return 0.0
+    return len(words & _tokens(haystack)) / len(words)
+
+
+def pick_best_song(songs: list, artist: str, title: str, max_duration: int = 1800) -> dict | None:
+    """Выбирает релиз из выдачи YouTube Music, совпадающий с песней по названию.
+
+    Если название не совпало хотя бы на 60% слов — None (тогда ищем на обычном YouTube).
+    """
+    best, best_score = None, 0.0
+    for pos, song in enumerate(songs):
+        duration = song.get("duration") or 0
+        if duration and (duration > max_duration or duration < 45):
+            continue
+        title_match = _overlap(title, song.get("title", ""))
+        if title_match < 0.6:
+            continue
+        artist_match = _overlap(artist, song.get("artist", "")) if artist else 0.5
+        score = 2 * title_match + 1.5 * artist_match - 0.1 * pos
+        if score > best_score:
+            best, best_score = song, score
+    return best

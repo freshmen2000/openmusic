@@ -73,7 +73,10 @@ class Downloader:
                 break
             try:
                 result = await asyncio.to_thread(self._download_sync, item.video_id)
-                if not item.future.done():
+                if item.future.cancelled():
+                    # Бот перестал ждать (таймаут) — убираем скачанное, чтобы не копилось
+                    self._cleanup(result)
+                elif not item.future.done():
                     item.future.set_result(result)
             except Exception as e:
                 if not isinstance(e, TooLongError):
@@ -82,6 +85,13 @@ class Downloader:
                     item.future.set_exception(e)
             finally:
                 self.queue.task_done()
+
+    @staticmethod
+    def _cleanup(result: tuple[str, dict]):
+        path, info = result
+        for p in (path, (info or {}).get("_thumb_path")):
+            if p and os.path.exists(p):
+                os.remove(p)
 
     def _download_sync(self, video_id: str) -> tuple[str, dict]:
         """Один запрос к YouTube: метаданные + загрузка + ffmpeg → mp3.
@@ -94,6 +104,8 @@ class Downloader:
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
+            "socket_timeout": 20,  # не висеть бесконечно, если YouTube не отвечает
+            "retries": 3,
             "writethumbnail": True,  # обложка для плеера Telegram
             "match_filter": match_filter_func(
                 f"duration <=? {MAX_DURATION} & !is_live"
