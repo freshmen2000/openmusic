@@ -129,6 +129,83 @@ ssh -i ~/.ssh/openmusic_deploy deploy@213.193.199.84
 
 Приватный ключ после этого можно удалить с devbox: он нужен только GitHub.
 
+## Тестовый бот и ветка dev (с v1.9)
+
+```
+ветка dev  → Actions → образ :dev    → тестовый бот  (/opt/music_bot_test)
+ветка main → Actions → образ :latest → основной бот  (/opt/music_bot)
+```
+
+Новая версия сначала уходит в `dev`, проверяется на тестовом боте и только потом сливается в `main`.
+
+### Один раз: обновить скрипт деплоя и ключ
+
+Новый `openmusic-deploy` понимает цель: `prod` (по умолчанию) или `test`. На VPS:
+
+```bash
+sudo curl -fsSLo /usr/local/bin/openmusic-deploy https://raw.githubusercontent.com/freshmen2000/openmusic/main/deploy/deploy.sh
+sudo chmod 755 /usr/local/bin/openmusic-deploy
+curl -fsSLo /opt/music_bot/docker-compose.yml https://raw.githubusercontent.com/freshmen2000/openmusic/main/docker-compose.yml
+sudo nano /home/deploy/.ssh/authorized_keys
+```
+
+В начале строки ключа замените `command="sudo /usr/local/bin/openmusic-deploy"` на
+`command="sudo /usr/local/bin/openmusic-deploy $SSH_ORIGINAL_COMMAND"` — так GitHub сможет передать цель (`prod`/`test`), а скрипт её проверит: любое другое значение отклоняется.
+
+### Один раз: тестовый бот
+
+1. В @BotFather — `/newbot`, например `OpenMusic Test` / `openmusic_test_bot`; токен — в KeePass.
+2. В @BotFather для тестового бота тоже включить `/setinline` и `/setinlinefeedback`.
+3. На VPS:
+
+```bash
+sudo mkdir -p /opt/music_bot_test/data && sudo chown -R vagan:vagan /opt/music_bot_test
+cp /opt/music_bot/docker-compose.yml /opt/music_bot_test/
+nano /opt/music_bot_test/.env      # см. ниже
+chmod 600 /opt/music_bot_test/.env
+```
+
+```
+BOT_TOKEN=<токен тестового бота>
+ADMIN_IDS=543028613
+GENIUS_TOKEN=<тот же>
+MAX_WORKERS=1
+OPENMUSIC_TAG=dev
+CONTAINER_NAME=music_bot_test
+MEM_LIMIT=400m
+BACKUP_SEND=off
+```
+
+4. На devbox — ветка `dev`:
+
+```bash
+cd ~/openmusic && git checkout -b dev && git push -u origin dev
+```
+
+Actions соберёт `:dev` и задеплоит тестового бота; придёт «✅ OpenMusic … запущен» от тестового бота (сначала нажмите у него /start).
+
+Память: основной бот ограничен 700 МБ, тестовый — 400 МБ; в простое оба занимают гораздо меньше. Проверка: `sudo docker stats --no-stream`.
+
+### Как теперь выпускать версии
+
+```bash
+# devbox: новая версия — в dev
+cd ~/openmusic && git checkout dev
+cd ~ && unzip -o ~/OpenMusic_vX.zip && cd ~/openmusic
+git add -A && git commit -m "vX: …" && git push          # → тестовый бот
+
+# проверили тестового бота — в прод
+git checkout main && git merge dev && git push            # → основной бот
+git tag vX && git push --tags
+git checkout dev
+```
+
+## Мониторинг (с v1.9)
+
+- Бот раз в минуту обновляет `data/heartbeat`, если база отвечает и загрузки работают. Docker `HEALTHCHECK` помечает контейнер `unhealthy`, если файл старше 3 минут: `sudo docker ps` покажет `(healthy)` / `(unhealthy)`.
+- **Внешний монитор** (сработает, даже если VPS целиком выключен): https://healthchecks.io → New Check → Period 5 min, Grace 10 min → скопировать Ping URL → в `.env` бота `HEALTHCHECK_URL=https://hc-ping.com/…` → `sudo docker compose up -d`. В Integrations — Telegram или почта для тревог. Если база перестала отвечать, бот сам отправит `…/fail`.
+- `/stats` (админ) — откуда пришли пользователи, нагрузка: скачано, из кэша, среднее время, очередь.
+
 ## Inline-режим (один раз, с v1.5)
 
 В @BotFather:

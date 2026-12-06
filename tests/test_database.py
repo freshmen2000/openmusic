@@ -78,3 +78,42 @@ def test_rename_playlist():
     assert run(db.rename_playlist(pid, 2, "new")) == "forbidden"
     assert run(db.rename_playlist(pid, 1, "new")) == "ok"
     assert {p["name"] for p in run(db.get_user_playlists(1))} == {"new", "taken"}
+
+
+def test_register_user_first_touch_and_source_stats():
+    assert run(db.register_user(1, "tiktok1")) is True
+    assert run(db.register_user(1, "ads")) is False          # источник фиксируется при первом входе
+    run(db.log_activity(1))
+    run(db.log_activity(2))                                   # пришёл без метки → direct
+    stats = {r["source"]: r for r in run(db.get_source_stats())}
+    assert stats["tiktok1"]["users"] == 1 and stats["tiktok1"]["active7"] == 1
+    assert stats["direct"]["users"] == 1
+    assert stats["tiktok1"]["returned"] == 0                  # в другой день ещё не возвращался
+
+
+def test_share_playlist_code_and_copy():
+    run(db.create_playlist(1, "Мой"))
+    pid = run(db.get_user_playlists(1))[0]["id"]
+    run(db.add_track_to_playlist(pid, 1, "v1", "t1", "p1", 100))
+    run(db.add_track_to_playlist(pid, 1, "v2", "t2", "p2", 200))
+    code = run(db.get_or_create_share_code(pid, 1))
+    assert code and len(code) == 8
+    assert run(db.get_or_create_share_code(pid, 1)) == code   # одна ссылка на плейлист
+    assert run(db.get_or_create_share_code(pid, 2)) is None   # чужой плейлист не расшарить
+    shared = run(db.get_shared_playlist(code))
+    assert shared["name"] == "Мой" and shared["owner_id"] == 1
+    assert [t["video_id"] for t in shared["tracks"]] == ["v1", "v2"]
+    assert run(db.get_shared_playlist("nope")) is None
+    run(db.delete_playlist(pid, 1))
+    assert run(db.get_shared_playlist(code)) is None          # ссылка умирает вместе с плейлистом
+
+
+def test_delete_user_data():
+    run(db.register_user(5, "x"))
+    run(db.create_playlist(5, "a"))
+    run(db.add_to_history(5, "v", "t", "p"))
+    run(db.log_activity(5))
+    counts = run(db.delete_user_data(5))
+    assert counts["playlists"] == 1 and counts["history"] == 1 and counts["users"] == 1
+    assert run(db.get_user_playlists(5)) == []
+    assert run(db.get_recent_history(5)) == []

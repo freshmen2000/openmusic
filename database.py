@@ -1,4 +1,5 @@
 import os
+import secrets
 from contextlib import asynccontextmanager
 from typing import List, Optional
 
@@ -66,6 +67,28 @@ async def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
                 ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        # Пользователи: откуда пришли (first-touch, метка из t.me/бот?start=<метка>)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                source TEXT NOT NULL DEFAULT 'direct',
+                first_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.execute(
+            "INSERT OR IGNORE INTO users (user_id, source, first_seen) "
+            "SELECT user_id, 'unknown', MIN(ts) FROM activity GROUP BY user_id"
+        )
+        # Ссылки «поделиться плейлистом»: t.me/бот?start=pl_<code>
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS playlist_shares (
+                code TEXT PRIMARY KEY,
+                playlist_id INTEGER NOT NULL UNIQUE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE
             )
         """)
 
@@ -339,7 +362,99 @@ async def log_activity(user_id: int):
             "INSERT INTO activity (user_id, ts) VALUES (?, datetime('now'))",
             (user_id,),
         )
+        await db.execute("INSERT OR IGNORE INTO users (user_id, source) VALUES (?, 'direct')", (user_id,))
         await db.commit()
+
+
+async def register_user(user_id: int, source: str) -> bool:
+    """Запоминает, откуда пришёл пользователь (только первый раз). True — новый пользователь."""
+    async with connect() as db:
+        cursor = await db.execute(
+            "INSERT OR IGNORE INTO users (user_id, source) VALUES (?, ?)", (user_id, source[:64])
+        )
+        await db.commit()
+        return cursor.rowcount > 0
+
+
+async def get_source_stats(limit: int = 15) -> list[dict]:
+    """По источникам: сколько пришло, активны за 7 дней, вернулись хотя бы раз на другой день."""
+    async with connect() as db:
+        async with db.execute(
+            """SELECT u.source,
+                      COUNT(*) AS users,
+                      SUM(EXISTS (SELECT 1 FROM activity a WHERE a.user_id = u.user_id
+                                  AND a.ts >= datetime('now', '-7 days'))) AS active7,
+                      SUM(EXISTS (SELECT 1 FROM activity a WHERE a.user_id = u.user_id
+                                  AND date(a.ts) > date(u.first_seen))) AS returned
+               FROM users u
+               GROUP BY u.source
+               ORDER BY users DESC
+               LIMIT ?""",
+            (limit,),
+        ) as cursor:
+            return [dict(row) for row in await cursor.fetchall()]
+
+
+# --- «Поделиться плейлистом» ---
+
+async def get_or_create_share_code(playlist_id: int, user_id: int) -> str | None:
+    """Код ссылки на плейлист (один на плейлист). None — плейлист чужой или его нет."""
+    if not await get_playlist(playlist_id, user_id):
+        return None
+    async with connect() as db:
+        async with db.execute(
+            "SELECT code FROM playlist_shares WHERE playlist_id = ?", (playlist_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            if row:
+                return row[0]
+        for _ in range(5):
+            code = secrets.token_urlsafe(6)   # 8 символов: A-Z a-z 0-9 - _
+            try:
+                await db.execute(
+                    "INSERT INTO playlist_shares (code, playlist_id) VALUES (?, ?)", (code, playlist_id)
+                )
+                await db.commit()
+                return code
+            except aiosqlite.IntegrityError:
+                continue
+    return None
+
+
+async def get_shared_playlist(code: str) -> dict | None:
+    """Плейлист по коду ссылки: {id, name, owner_id, tracks}."""
+    async with connect() as db:
+        async with db.execute(
+            """SELECT p.id, p.name, p.user_id FROM playlist_shares s
+               JOIN playlists p ON p.id = s.playlist_id WHERE s.code = ?""",
+            (code,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if not row:
+            return None
+        async with db.execute(
+            """SELECT video_id, title, performer, duration FROM playlist_tracks
+               WHERE playlist_id = ? ORDER BY added_at, id""",
+            (row["id"],),
+        ) as cursor:
+            tracks = [dict(r) for r in await cursor.fetchall()]
+        return {"id": row["id"], "name": row["name"], "owner_id": row["user_id"], "tracks": tracks}
+
+
+async def delete_user_data(user_id: int) -> dict:
+    """/deletemydata: плейлисты (с треками и ссылками), история, активность, запись пользователя."""
+    async with connect() as db:
+        counts = {}
+        for table, sql in (
+            ("playlists", "DELETE FROM playlists WHERE user_id = ?"),
+            ("history", "DELETE FROM history WHERE user_id = ?"),
+            ("activity", "DELETE FROM activity WHERE user_id = ?"),
+            ("users", "DELETE FROM users WHERE user_id = ?"),
+        ):
+            cursor = await db.execute(sql, (user_id,))
+            counts[table] = cursor.rowcount
+        await db.commit()
+        return counts
 
 
 async def get_stats() -> dict:

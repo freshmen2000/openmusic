@@ -55,3 +55,16 @@ def test_keyboards_callback_data_fit_limit(bot_module):
             for button in row:
                 if button.callback_data:
                     assert len(button.callback_data.encode()) <= 64
+
+
+def test_feedback_user_id_parsing(bot_module):
+    text = "💬 Отзыв от Иван (@ivan)\nID: 543028613\n\nвсё супер\n\n↩️ Ответьте на это сообщение"
+    assert bot_module.feedback_user_id(text) == 543028613
+    assert bot_module.feedback_user_id("ID: 123") is None          # не отзыв — не трогаем
+    assert bot_module.feedback_user_id(None) is None
+
+
+def test_source_tag_validation(bot_module):
+    assert bot_module._SOURCE_TAG.match("tiktok_dec-1")
+    assert not bot_module._SOURCE_TAG.match("bad tag")
+    assert not bot_module._SOURCE_TAG.match("x" * 65)

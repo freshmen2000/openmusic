@@ -27,4 +27,9 @@ ENV DB_PATH=/app/data/cache.db \
     DOWNLOADS_DIR=/app/downloads \
     PYTHONUNBUFFERED=1
 
+# Бот раз в минуту обновляет data/heartbeat, если база отвечает и загрузки работают.
+# Файл старше 3 минут — контейнер «unhealthy» (видно в docker ps).
+HEALTHCHECK --interval=60s --timeout=5s --start-period=120s --retries=3 \
+    CMD python -c "import os,sys,time; p=os.environ.get('HEARTBEAT_FILE','/app/data/heartbeat'); sys.exit(0 if time.time()-os.path.getmtime(p) < 180 else 1)"
+
 CMD ["python", "bot.py"]

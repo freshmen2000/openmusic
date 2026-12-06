@@ -2,16 +2,17 @@ services:
   bot:
     # Образ собирает GitHub Actions (ghcr.io). На VPS: только pull, без сборки.
     # build оставлен для локальной разработки: docker compose up -d --build
+    # Тестовый бот: в его .env — OPENMUSIC_TAG=dev, CONTAINER_NAME=music_bot_test, MEM_LIMIT=400m
     image: ghcr.io/freshmen2000/openmusic:${OPENMUSIC_TAG:-latest}
     build: .
-    container_name: music_bot
+    container_name: ${CONTAINER_NAME:-music_bot}
     restart: unless-stopped
     env_file:
       - .env
     volumes:
       # Каталог, а не файл: иначе Docker создаст вместо cache.db папку
       - ./data:/app/data
-    mem_limit: 700m
+    mem_limit: ${MEM_LIMIT:-700m}
     logging:
       driver: json-file
       options:

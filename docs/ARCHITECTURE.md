@@ -56,6 +56,14 @@
 ### Бэкапы (backup.py)
 - `backup_scheduler` (фоновая задача): старт — копия, если за сегодня нет; дальше ежедневно в `BACKUP_HOUR_UTC` → `run_backup`: `make_backup` (sqlite3 `backup()` → gzip → атомарный `os.replace`, `latest.db.gz`) → `verify_backup` (распаковка, `integrity_check`, счётчики) → `rotate` (`select_to_delete`: N последних + K понедельников). По понедельникам `send_document` первому админу.
 
+### Запуск, источники, обратная связь (v1.8)
+- `/start <payload>`: `pl_<code>` — ссылка на плейлист (`playlist_shares`), иначе метка источника (`[A-Za-z0-9_-]{1,64}`) → `register_user` (first-touch, таблица `users`). Новым — приветствие.
+- `/feedback` → FSM → текст админам с `ID: <user_id>`; reply админа → `admin_reply` → `feedback_user_id` → сообщение пользователю.
+
+### Мониторинг (v1.9)
+- `heartbeat()` — раз в минуту `health_ok()` (запрос к базе + `downloader.healthy`) → `data/heartbeat`; раз в `HEALTHCHECK_INTERVAL` — GET `HEALTHCHECK_URL` (или `/fail`). Dockerfile `HEALTHCHECK` проверяет возраст файла.
+- `METRICS` (в памяти): скачивания, ошибки, попадания в кэш, длительности → `/stats`.
+
 ### music_api.py
 - Deezer без ключа: `get_similar_artists` (рекомендации), `get_similar_tracks` (кнопка 🔁: `/search/track` → `/artist/{id}/radio`, запасной путь — топ-треки похожих исполнителей), `pick_varied` — не больше 2 треков от исполнителя.
 

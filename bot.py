@@ -2,7 +2,11 @@ import asyncio
 import logging
 import os
 import random
+import re
 import tempfile
+import time
+from collections import deque
+from urllib.parse import quote
 from collections import defaultdict
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -11,7 +15,7 @@ import yt_dlp
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
-from aiogram.filters import Command, StateFilter
+from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
@@ -41,9 +45,13 @@ from database import (
     add_tracks_bulk,
     create_playlist,
     create_playlist_unique,
+    delete_user_data,
     delete_playlist,
     get_all_user_tracks,
     get_cached,
+    get_or_create_share_code,
+    get_shared_playlist,
+    get_source_stats,
     get_or_create_playlist,
     get_playlist,
     get_recent_history,
@@ -54,6 +62,7 @@ from database import (
     init_db,
     is_track_in_playlist,
     log_activity,
+    register_user,
     remove_track_from_playlist,
     rename_playlist,
     save_cache,
@@ -88,7 +97,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 MAX_WORKERS = int(os.getenv("MAX_WORKERS", "2"))
 MAX_FILE_SIZE = 50 * 1024 * 1024  # лимит Telegram Bot API
 MAX_PLAY_TRACKS = 50  # сколько треков максимум отправлять за раз в «Воспроизвести»
-VERSION = "1.7"
+VERSION = "1.9"
 
 # Таймауты, чтобы бот не молчал, если YouTube завис
 SEARCH_TIMEOUT = 25      # поиск на YouTube / YouTube Music, сек
@@ -211,6 +220,10 @@ class TooBigError(Exception):
 
 class NewPlaylist(StatesGroup):
     name = State()
+
+
+class Feedback(StatesGroup):
+    text = State()
 
 
 class LyricsSearch(StatesGroup):
@@ -348,6 +361,17 @@ def playlists_keyboard(playlists: list) -> InlineKeyboardMarkup:
 
 PLAYLISTS_TITLE = "Ваши плейлисты. Нажмите на название — сразу начну играть с первого трека; ⚙️ — управление."
 
+
+# Метрики с момента запуска — для /stats (оценка нагрузки)
+METRICS = {
+    "started": time.time(),
+    "downloads": 0,          # скачано с YouTube
+    "download_failed": 0,
+    "cache_hits": 0,         # отдано из кэша без скачивания
+    "download_seconds": deque(maxlen=200),
+}
+
+BOT_USERNAME = ""          # заполняется при запуске (bot.me())
 
 _playbacks: dict[int, asyncio.Task] = {}   # user_id -> текущее воспроизведение
 
@@ -515,17 +539,139 @@ async def handle_search(message: Message, user_id: int, query: str, source: str 
 
 # --- Команды и кнопки меню ---
 
+_SOURCE_TAG = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+WELCOME = (
+    "👋 Привет! Я <b>OpenMusic</b> — помогаю найти и узнать музыку.\n\n"
+    "🎤 <b>Узнаю песню</b> по голосовому или кружку — запишите 10–15 секунд, пока играет трек.\n"
+    "🔤 <b>Найду по строчке</b> из текста — кнопка «По словам».\n"
+    "📥 <b>Перенесу плейлист</b> из Spotify, VK, Яндекс Музыки — по скриншоту или ссылке.\n"
+    "🔁 <b>Подберу похожую музыку</b> под ваш вкус.\n"
+    "🔎 Или просто напишите название песни.\n\n"
+    "Подробнее — /help"
+)
+
+HELP = (
+    "📖 <b>Как пользоваться OpenMusic</b>\n\n"
+    "<b>Узнать песню.</b> Пока играет музыка, запишите голосовое или кружок на 10–15 секунд "
+    "(или пришлите аудио/видео).\n\n"
+    "<b>Найти по словам.</b> «🔤 По словам» → строчка из песни.\n\n"
+    "<b>Поиск.</b> Напишите название или исполнителя. Сначала — релизные версии, "
+    "кнопка «📺 Клипы, лайвы, ремиксы» — остальное.\n\n"
+    "<b>Под каждым треком:</b> ❤️ в «Любимое», ➕ в плейлист, 🔁 похожие треки, "
+    "📝 текст песни.\n\n"
+    "<b>Плейлисты.</b> «📋 Плейлисты» → нажмите на название — играет по порядку. "
+    "⚙️ — переименовать, перемешать, 🔗 поделиться ссылкой с друзьями.\n\n"
+    "<b>Перенос плейлиста.</b> «📥 Импорт плейлиста» → скриншоты списка, ссылка "
+    "(YouTube, Яндекс Музыка) или список текстом.\n\n"
+    "<b>В любом чате:</b> напишите <code>@{bot} название</code> — и отправьте трек собеседнику.\n\n"
+    "/history — недавно слушали · /feedback — написать нам · /privacy — какие данные храним"
+)
+
+
 @dp.message(Command("start"))
-async def cmd_start(message: Message, state: FSMContext):
+async def cmd_start(message: Message, state: FSMContext, command: CommandObject):
     await state.clear()
-    await log_activity(message.from_user.id)
+    user_id = message.from_user.id
+    payload = (command.args or "").strip()
+    share_code = payload[3:] if payload.startswith("pl_") else None
+    source = "share" if share_code else (payload if _SOURCE_TAG.match(payload) else "direct")
+    is_new = await register_user(user_id, source)
+    await log_activity(user_id)
+
+    if is_new or not share_code:
+        await message.answer(WELCOME, parse_mode="HTML", reply_markup=get_main_keyboard())
+    if share_code:
+        await show_shared_playlist(message, user_id, share_code)
+
+
+@dp.message(Command("help"))
+async def cmd_help(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(HELP.format(bot=BOT_USERNAME or "бот"), parse_mode="HTML",
+                         reply_markup=get_main_keyboard())
+
+
+PRIVACY = (
+    "🔒 <b>Какие данные хранит OpenMusic</b>\n\n"
+    "• ваш Telegram ID (без имени и номера телефона);\n"
+    "• ваши плейлисты и историю прослушанных треков — для «Недавно слушали» и рекомендаций;\n"
+    "• время действий в боте — для общей статистики;\n"
+    "• откуда вы пришли (метка ссылки), если пришли по ссылке.\n\n"
+    "Голосовые и скриншоты используются только для распознавания и сразу удаляются. "
+    "Технические логи (ошибки, поисковые запросы) хранятся несколько дней и затем перезаписываются. "
+    "Данные не продаются и не передаются третьим лицам.\n\n"
+    "Удалить всё о себе — /deletemydata"
+)
+
+
+@dp.message(Command("privacy"))
+async def cmd_privacy(message: Message):
+    await message.answer(PRIVACY, parse_mode="HTML")
+
+
+@dp.message(Command("deletemydata"))
+async def cmd_delete_my_data(message: Message):
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🗑 Да, удалить всё", callback_data="delme:yes")
+    builder.button(text="Отмена", callback_data="delme:no")
+    builder.adjust(2)
     await message.answer(
-        "Отправьте название песни или исполнителя.\n\n"
-        "🔤 Не помните название? Нажмите «По словам» и напишите строчку из песни.\n"
-        "🎤 Играет что-то незнакомое? Запишите голосовое или кружок на 10–15 секунд, "
-        "и я узнаю трек.",
-        reply_markup=get_main_keyboard(),
+        "Удалить все ваши плейлисты, историю и статистику? Это нельзя отменить.",
+        reply_markup=builder.as_markup(),
     )
+
+
+@dp.callback_query(F.data.startswith("delme:"))
+async def delete_my_data(callback: CallbackQuery):
+    await callback.answer()
+    if callback.data == "delme:no":
+        await callback.message.edit_text("Ничего не удалено.")
+        return
+    counts = await delete_user_data(callback.from_user.id)
+    await callback.message.edit_text(
+        f"🗑 Удалено: плейлистов — {counts['playlists']}, записей истории — {counts['history']}. "
+        "Если снова воспользуетесь ботом, данные начнут сохраняться заново."
+    )
+
+
+# --- Обратная связь ---
+
+@dp.message(Command("feedback"))
+async def cmd_feedback(message: Message, state: FSMContext):
+    await state.set_state(Feedback.text)
+    await message.answer(
+        "💬 Напишите, что понравилось, что сломалось или чего не хватает — одним сообщением "
+        "(или /cancel). Ответ придёт сюда же."
+    )
+
+
+@dp.message(StateFilter(Feedback.text), F.text)
+async def feedback_entered(message: Message, state: FSMContext):
+    if message.text.startswith("/"):
+        return
+    await state.clear()
+    user = message.from_user
+    who = user.full_name + (f" (@{user.username})" if user.username else "")
+    text = (
+        f"💬 Отзыв от {who}\nID: {user.id}\n\n{message.text[:3500]}\n\n"
+        "↩️ Ответьте на это сообщение — ответ уйдёт пользователю."
+    )
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(admin_id, text)
+        except Exception as e:
+            logger.warning("feedback to admin %s failed: %s", admin_id, e)
+    await message.answer("Спасибо! Сообщение передано команде 🙌", reply_markup=get_main_keyboard())
+
+
+_FEEDBACK_ID = re.compile(r"^ID: (\d+)$", re.M)
+
+
+def feedback_user_id(text: str | None) -> int | None:
+    """ID пользователя из пересланного админу отзыва."""
+    m = _FEEDBACK_ID.search(text or "")
+    return int(m.group(1)) if m and (text or "").startswith("💬 Отзыв от") else None
 
 
 @dp.message(Command("cancel"))
@@ -575,12 +721,43 @@ async def cmd_stats(message: Message):
     if message.from_user.id not in ADMIN_IDS:
         return
     stats = await get_stats()
+    sources = await get_source_stats()
+    durations = list(METRICS["download_seconds"])
+    avg = sum(durations) / len(durations) if durations else 0
+    uptime_h = (time.time() - METRICS["started"]) / 3600
+    served = METRICS["downloads"] + METRICS["cache_hits"]
+    hit_rate = METRICS["cache_hits"] / served * 100 if served else 0
+    lines = [
+        "📊 <b>Статистика</b>",
+        f"Сегодня: {stats['today']} · за 30 дней: {stats['month']} · всего: {stats['total']}",
+        "",
+        "<b>Откуда пришли</b> (всего / активны 7 дн / вернулись):",
+    ]
+    for row in sources:
+        lines.append(f"• {row['source']}: {row['users']} / {row['active7']} / {row['returned']}")
+    lines += [
+        "",
+        f"<b>Нагрузка</b> за {uptime_h:.1f} ч работы:",
+        f"Скачано: {METRICS['downloads']} (ошибок {METRICS['download_failed']}), "
+        f"из кэша: {METRICS['cache_hits']} ({hit_rate:.0f}%)",
+        f"Среднее скачивание: {avg:.1f} с · очередь сейчас: {downloader.pending}",
+    ]
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+
+@dp.message(Command("link"))
+async def cmd_link(message: Message, command: CommandObject):
+    """Админ: /link tiktok1 → ссылка с меткой источника для рекламы."""
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    tag = (command.args or "").strip()
+    if not _SOURCE_TAG.match(tag) or tag.startswith("pl_"):
+        await message.answer("Формат: /link метка (латиница, цифры, _ и -, до 64 символов), например /link tiktok_dec1")
+        return
     await message.answer(
-        f"📊 Статистика\n\n"
-        f"Сегодня: {stats['today']}\n"
-        f"За 30 дней: {stats['month']}\n"
-        f"Всего уникальных: {stats['total']}\n"
-        f"В очереди загрузок: {downloader.pending}"
+        f"🔗 Ссылка для «{tag}»:\nhttps://t.me/{BOT_USERNAME}?start={tag}\n\n"
+        "Кто впервые придёт по ней, будет учтён в /stats под этой меткой.",
+        disable_web_page_preview=True,
     )
 
 
@@ -1091,6 +1268,20 @@ async def playlist_name_entered(message: Message, state: FSMContext):
         await message.answer("Плейлист с таким названием уже существует.")
 
 
+@dp.message(F.reply_to_message & F.text & F.from_user.id.in_(ADMIN_IDS))
+async def admin_reply(message: Message):
+    target = feedback_user_id(message.reply_to_message.text)
+    if target is None:
+        if not message.text.startswith("/"):
+            await handle_search(message, message.from_user.id, message.text)
+        return
+    try:
+        await bot.send_message(target, f"💬 Ответ от команды OpenMusic:\n\n{message.text}")
+        await message.reply("✅ Ответ отправлен.")
+    except Exception as e:
+        await message.reply(f"❌ Не удалось отправить: {e}")
+
+
 @dp.message(F.text & ~F.text.startswith("/"))
 async def handle_text(message: Message):
     await handle_search(message, message.from_user.id, message.text)
@@ -1194,6 +1385,9 @@ async def show_playlist(callback: CallbackQuery, playlist_id: int):
         builder.button(text="▶️ Играть", callback_data=f"playpl:{playlist_id}:0")
         builder.button(text="🔀 Вперемешку", callback_data=f"shufpl:{playlist_id}")
         rows.append(2)
+    if tracks:
+        builder.button(text="🔗 Поделиться", callback_data=f"share:{playlist_id}")
+        rows.append(1)
     builder.button(text="✏️ Переименовать", callback_data=f"renpl:{playlist_id}")
     builder.button(text="🗑 Удалить", callback_data=f"delpl:{playlist_id}")
     rows.append(2)
@@ -1270,6 +1464,81 @@ async def shuffle_playlist(callback: CallbackQuery):
     await callback.answer("🔀 Перемешиваю")
     random.shuffle(tracks)
     start_playback(callback.message, user_id, tracks, f"🔀 «{pl['name']}» вперемешку")
+
+
+@dp.callback_query(F.data.startswith("share:"))
+async def share_playlist(callback: CallbackQuery):
+    playlist_id = int(callback.data.split(":")[1])
+    pl = await get_playlist(playlist_id, callback.from_user.id)
+    code = await get_or_create_share_code(playlist_id, callback.from_user.id) if pl else None
+    if not code or not BOT_USERNAME:
+        await callback.answer("Не получилось создать ссылку.", show_alert=True)
+        return
+    await callback.answer()
+    link = f"https://t.me/{BOT_USERNAME}?start=pl_{code}"
+    share_url = "https://t.me/share/url?url={}&text={}".format(
+        quote(link), quote(f"Послушай мой плейлист «{pl['name']}» 🎧")
+    )
+    builder = InlineKeyboardBuilder()
+    builder.button(text="📤 Отправить другу", url=share_url)
+    await callback.message.answer(
+        f"🔗 Ссылка на плейлист «{pl['name']}»:\n{link}\n\n"
+        "Кто откроет — сможет послушать его и сохранить себе. Изменения в плейлисте "
+        "видны по той же ссылке.",
+        reply_markup=builder.as_markup(),
+        disable_web_page_preview=True,
+    )
+
+
+async def show_shared_playlist(message: Message, user_id: int, code: str):
+    shared = await get_shared_playlist(code)
+    if not shared or not shared["tracks"]:
+        await message.answer("😔 Плейлист по этой ссылке удалён или пуст.")
+        return
+    tracks = shared["tracks"]
+    lines = "\n".join(f"{i}. {caption_for(t['title'] or '?', t['performer'] or 'Unknown')}"
+                      for i, t in enumerate(tracks[:10], 1))
+    more = f"\n…и ещё {len(tracks) - 10}" if len(tracks) > 10 else ""
+    builder = InlineKeyboardBuilder()
+    builder.button(text="▶️ Слушать", callback_data=f"shpl:{code}:0")
+    if shared["owner_id"] != user_id:
+        builder.button(text="💾 Сохранить себе", callback_data=f"shsave:{code}")
+    builder.adjust(2)
+    await message.answer(
+        f"🎧 Плейлист «{shared['name']}» — {len(tracks)} треков:\n\n{lines}{more}",
+        reply_markup=builder.as_markup(),
+    )
+
+
+@dp.callback_query(F.data.startswith("shpl:"))
+async def play_shared(callback: CallbackQuery):
+    _, code, offset = (callback.data.split(":") + ["0"])[:3]
+    shared = await get_shared_playlist(code)
+    if not shared or not shared["tracks"]:
+        await callback.answer("Плейлист удалён или пуст.", show_alert=True)
+        return
+    await callback.answer("▶️ Играю")
+    await log_activity(callback.from_user.id)
+    start_playback(callback.message, callback.from_user.id, shared["tracks"], f"«{shared['name']}»",
+                   int(offset), next_data=f"shpl:{code}:{{offset}}")
+
+
+@dp.callback_query(F.data.startswith("shsave:"))
+async def save_shared(callback: CallbackQuery):
+    code = callback.data.split(":", 1)[1]
+    shared = await get_shared_playlist(code)
+    if not shared or not shared["tracks"]:
+        await callback.answer("Плейлист удалён или пуст.", show_alert=True)
+        return
+    user_id = callback.from_user.id
+    playlist_id, name = await create_playlist_unique(user_id, shared["name"])
+    added = await add_tracks_bulk(playlist_id, user_id, shared["tracks"])
+    await callback.answer("💾 Сохранено")
+    builder = InlineKeyboardBuilder()
+    builder.button(text="▶️ Играть", callback_data=f"playpl:{playlist_id}:0")
+    builder.button(text="⚙️ Управление", callback_data=f"editpl:{playlist_id}")
+    await callback.message.answer(f"💾 Плейлист «{name}» ({added} треков) теперь у вас в «📋 Плейлисты».",
+                                  reply_markup=builder.as_markup())
 
 
 @dp.callback_query(F.data == "stop")
@@ -1475,9 +1744,16 @@ async def fetch_track(video_id: str, chat_id: int, reply_markup=None) -> tuple[d
             if cached:
                 return cached, None
 
-            file_path, info = await asyncio.wait_for(
-                await downloader.add_task(video_id), DOWNLOAD_TIMEOUT
-            )
+            started = time.monotonic()
+            try:
+                file_path, info = await asyncio.wait_for(
+                    await downloader.add_task(video_id), DOWNLOAD_TIMEOUT
+                )
+            except Exception:
+                METRICS["download_failed"] += 1
+                raise
+            METRICS["downloads"] += 1
+            METRICS["download_seconds"].append(time.monotonic() - started)
             thumb = info.get("_thumb_path")
             if thumb:
                 extra_files.append(thumb)
@@ -1536,6 +1812,7 @@ async def deliver_track(message: Message, user_id: int, video_id: str) -> bool |
 
     cached = await get_cached(video_id)
     if cached:
+        METRICS["cache_hits"] += 1
         await send_cached_audio(message, cached)
         await add_to_history(user_id, video_id, cached["title"], cached["performer"])
         return True
@@ -1790,8 +2067,11 @@ async def cleanup_limiters():
 
 BOT_COMMANDS = [
     BotCommand(command="start", description="Главное меню"),
+    BotCommand(command="help", description="Как пользоваться"),
     BotCommand(command="history", description="Недавно слушали"),
-    BotCommand(command="import", description="Импорт плейлиста (скриншоты, ссылка, текст)"),
+    BotCommand(command="import", description="Перенести плейлист (скриншоты, ссылка, текст)"),
+    BotCommand(command="feedback", description="Написать нам"),
+    BotCommand(command="privacy", description="Какие данные храним"),
     BotCommand(command="cancel", description="Отменить ввод"),
 ]
 
@@ -1801,22 +2081,68 @@ async def setup_bot_profile():
     try:
         await bot.set_my_commands(BOT_COMMANDS)
         await bot.set_my_short_description(
-            "Найду и пришлю любую песню. Узнаю трек по записи или по строчке из текста."
+            "Узнаю песню по записи или строчке из текста, перенесу плейлист, подберу похожую музыку."
         )
         await bot.set_my_description(
-            "🎵 Напишите название песни или исполнителя — пришлю трек.\n"
             "🎤 Запишите голосовое, пока играет музыка, — узнаю песню.\n"
             "🔤 Помните только слова? Найду по строчке из текста.\n"
-            "📋 Плейлисты, ❤️ любимое и рекомендации похожей музыки.\n"
-            "📥 Импорт плейлистов из Spotify, VK, Яндекс Музыки и YouTube по скриншотам или ссылке."
+            "📥 Перенесу плейлист из Spotify, VK, Яндекс Музыки — по скриншоту или ссылке.\n"
+            "🔁 Подберу похожую музыку под ваш вкус.\n"
+            "📋 Плейлисты, ❤️ любимое, 🔗 делитесь плейлистами с друзьями."
         )
     except Exception:
         logger.warning("Не удалось обновить профиль бота", exc_info=True)
 
 
+HEARTBEAT_FILE = Path(os.getenv("HEARTBEAT_FILE") or Path(os.getenv("DB_PATH", "data/cache.db")).parent / "heartbeat")
+HEALTHCHECK_URL = os.getenv("HEALTHCHECK_URL", "").strip()          # например, https://hc-ping.com/<uuid>
+HEALTHCHECK_INTERVAL = int(os.getenv("HEALTHCHECK_INTERVAL", "300"))
+
+
+async def health_ok() -> bool:
+    """База отвечает и воркеры загрузок живы."""
+    try:
+        await get_cached("__healthcheck__")
+    except Exception:
+        logger.exception("healthcheck: база не отвечает")
+        return False
+    return downloader.healthy
+
+
+async def heartbeat():
+    """Раз в минуту — файл data/heartbeat (Docker HEALTHCHECK); раз в HEALTHCHECK_INTERVAL — пинг
+    внешнего монитора (healthchecks.io и т. п.): если пинги прекратятся, он сам пришлёт тревогу."""
+    import aiohttp
+
+    last_ping = 0.0
+    while True:
+        ok = await health_ok()
+        if ok:
+            try:
+                HEARTBEAT_FILE.parent.mkdir(parents=True, exist_ok=True)
+                HEARTBEAT_FILE.write_text(str(int(time.time())))
+            except OSError as e:
+                logger.warning("heartbeat file: %s", e)
+        if HEALTHCHECK_URL and (time.monotonic() - last_ping >= HEALTHCHECK_INTERVAL or not ok):
+            url = HEALTHCHECK_URL if ok else HEALTHCHECK_URL.rstrip("/") + "/fail"
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                    async with session.get(url) as resp:
+                        resp.raise_for_status()
+                last_ping = time.monotonic()
+            except Exception as e:
+                logger.warning("healthcheck ping failed: %s", e)
+        await asyncio.sleep(60)
+
+
 async def main():
+    global BOT_USERNAME
     await init_db()
     await setup_bot_profile()
+    try:
+        BOT_USERNAME = (await bot.me()).username or ""
+    except Exception:
+        logger.warning("Не удалось получить имя бота", exc_info=True)
     if ADMIN_IDS:
         alert_handler.start(notify_admins)
         await notify_admins(f"✅ OpenMusic v{VERSION} запущен")
@@ -1826,6 +2152,7 @@ async def main():
         asyncio.create_task(backup_scheduler(), name="backup-scheduler"),
     })
     await downloader.start()
+    _background.add(asyncio.create_task(heartbeat(), name="heartbeat"))
     logger.info("Bot starting polling...")
     try:
         await dp.start_polling(bot)

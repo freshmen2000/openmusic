@@ -2,7 +2,7 @@ name: CI/CD
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
     tags: ["v*"]
   pull_request:
   # Еженедельная пересборка: свежий yt-dlp (YouTube регулярно его ломает)
@@ -68,6 +68,7 @@ jobs:
           images: ${{ env.IMAGE }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=branch
             type=semver,pattern={{version}}
             type=sha,format=short
 
@@ -87,11 +88,14 @@ jobs:
   # (Settings → Secrets and variables → Actions → Variables) и секретами
   # DEPLOY_HOST, DEPLOY_KEY, DEPLOY_KNOWN_HOSTS. Ключ на VPS ограничен forced command:
   # он умеет только запустить deploy.sh. См. DEPLOY.md.
+  # main → основной бот (prod), dev → тестовый бот (test).
   deploy:
     needs: build
-    if: vars.DEPLOY_ENABLED == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: >-
+      vars.DEPLOY_ENABLED == 'true' && github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
     runs-on: ubuntu-latest
-    environment: production
+    environment: ${{ github.ref == 'refs/heads/dev' && 'test' || 'production' }}
     steps:
       - name: Deploy to VPS
         env:
@@ -103,5 +107,6 @@ jobs:
           printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          target=${{ github.ref == 'refs/heads/dev' && 'test' || 'prod' }}
           ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes \
-              deploy@"$DEPLOY_HOST" deploy
+              deploy@"$DEPLOY_HOST" "$target"

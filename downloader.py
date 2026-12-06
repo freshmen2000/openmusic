@@ -65,6 +65,11 @@ class Downloader:
     def pending(self) -> int:
         return self.queue.qsize()
 
+    @property
+    def healthy(self) -> bool:
+        """Все воркеры загрузок работают (не упали)."""
+        return self._running and bool(self._workers) and not any(t.done() for t in self._workers)
+
     async def _worker(self, worker_id: int):
         while self._running:
             item = await self.queue.get()
