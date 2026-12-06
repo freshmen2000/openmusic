@@ -54,6 +54,10 @@ def clean_line(text: str) -> str | None:
     # одиночная «E» (explicit) и обрывки иконок по краям
     line = re.sub(r"(^|\s)[EЕ](\s|$)", " ", line)
     line = re.sub(r"\s+", " ", line).strip(" .,;:-|•·")
+    # обрезанное приложением название: «DIEAGAIN (The Only Way T» — незакрытую скобку убираем
+    trimmed = re.sub(r"\s*[(\[][^)\]]*$", "", line).strip()
+    if trimmed and _WORD3.search(trimmed):
+        line = trimmed
     # одиночные строчные буквы по краям — обрывки обложек и значков («a Queen»)
     line = re.sub(r"^(?:[a-zа-яё]\s+)+|(?:\s+[a-zа-яё])+$", "", line).strip()
     # Мусор со строки состояния и панели навигации телефона («® --- Да (5) е», «Oo Q BW &»):

@@ -97,7 +97,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 MAX_WORKERS = int(os.getenv("MAX_WORKERS", "2"))
 MAX_FILE_SIZE = 50 * 1024 * 1024  # лимит Telegram Bot API
 MAX_PLAY_TRACKS = 50  # сколько треков максимум отправлять за раз в «Воспроизвести»
-VERSION = "1.9.1"
+VERSION = "1.9.2"
 
 # Таймауты, чтобы бот не молчал, если YouTube завис
 SEARCH_TIMEOUT = 25      # поиск на YouTube / YouTube Music, сек
@@ -354,16 +354,20 @@ def track_keyboard(video_id: str) -> InlineKeyboardMarkup:
 
 
 def playlists_keyboard(playlists: list) -> InlineKeyboardMarkup:
-    """▶️ название — сразу играет с первого трека; ⚙️ — управление плейлистом."""
+    """🎶 название — прислать треки в чат по порядку; ⚙️ — управление плейлистом."""
     builder = InlineKeyboardBuilder()
     for pl in playlists:
-        builder.button(text=f"▶️ {pl['name']}"[:60], callback_data=f"playpl:{pl['id']}:0")
+        builder.button(text=f"🎶 {pl['name']}"[:60], callback_data=f"playpl:{pl['id']}:0")
         builder.button(text="⚙️", callback_data=f"editpl:{pl['id']}")
     builder.adjust(*([2] * len(playlists)))
     return builder.as_markup()
 
 
-PLAYLISTS_TITLE = "Ваши плейлисты. Нажмите на название — сразу начну играть с первого трека; ⚙️ — управление."
+PLAYLISTS_TITLE = (
+    "Ваши плейлисты. Нажмите на название — пришлю треки в чат по порядку; "
+    "⚙️ — управление."
+)
+PLAY_HINT = "Нажмите ▶️ на первом треке — Telegram сыграет остальные по порядку."
 
 
 # Метрики с момента запуска — для /stats (оценка нагрузки)
@@ -427,7 +431,7 @@ async def _playback(message: Message, user_id: int, tracks: list, title: str,
     chunk = tracks[offset: offset + MAX_PLAY_TRACKS]
     total = len(tracks)
     span = f"треки {offset + 1}–{offset + len(chunk)} из {total}" if total > len(chunk) else f"{total} треков"
-    head = f"▶️ {title}: {span}, по порядку."
+    head = f"📤 Присылаю {title}: {span}, по порядку."
     header = await message.answer(head, reply_markup=stop_keyboard())
     failed = 0
     try:
@@ -487,14 +491,14 @@ async def _playback(message: Message, user_id: int, tracks: list, title: str,
             await header.edit_text(head)
         except Exception:
             pass
-        text = f"✅ {title}: всё отправлено, слушайте по порядку."
+        text = f"✅ {title}: все треки в чате. {PLAY_HINT}"
         if failed:
             text += f"\n⚠️ Не удалось загрузить треков: {failed}."
         builder = InlineKeyboardBuilder()
         next_offset = offset + len(chunk)
         if next_data and next_offset < total:
             builder.button(
-                text=f"▶️ Следующие {min(MAX_PLAY_TRACKS, total - next_offset)}",
+                text=f"📤 Прислать следующие {min(MAX_PLAY_TRACKS, total - next_offset)}",
                 callback_data=next_data.format(offset=next_offset),
             )
         await message.answer(text, reply_markup=builder.as_markup() if next_data and next_offset < total else None)
@@ -582,7 +586,8 @@ HELP = (
     "кнопка «📺 Клипы, лайвы, ремиксы» — остальное.\n\n"
     "<b>Под каждым треком:</b> ❤️ в «Любимое», ➕ в плейлист, 🔁 похожие треки, "
     "📝 текст песни.\n\n"
-    "<b>Плейлисты.</b> «📋 Плейлисты» → нажмите на название — играет по порядку. "
+    "<b>Плейлисты.</b> «📋 Плейлисты» → нажмите на название — пришлю треки по порядку, "
+    "нажмите ▶️ на первом, и Telegram сыграет остальные подряд. "
     "⚙️ — переименовать, перемешать, 🔗 поделиться ссылкой с друзьями.\n\n"
     "<b>Перенос плейлиста.</b> «📥 Импорт плейлиста» → скриншоты списка, ссылка "
     "(YouTube, Яндекс Музыка) или список текстом.\n\n"
@@ -716,7 +721,7 @@ async def cmd_history(message: Message, state: FSMContext):
     for i, t in enumerate(items, 1):
         name = caption_for(t["title"] or "Unknown", t["performer"] or "Unknown")
         lines.append(f"{i}. {name}")
-        builder.button(text=f"▶️ {i}. {name}"[:60], callback_data=f"dl:{t['video_id']}")
+        builder.button(text=f"🎵 {i}. {name}"[:60], callback_data=f"dl:{t['video_id']}")
     builder.adjust(1)
     await message.answer(
         "🕘 Недавно слушали:\n\n" + "\n".join(lines)[:3800],
@@ -1146,7 +1151,7 @@ async def import_default_name(callback: CallbackQuery, state: FSMContext):
     if not data.get("suggested"):
         await callback.message.answer("Напишите название плейлиста:")
         return
-    await run_import(callback.message, callback.from_user.id, state, data["suggested"])
+    await choose_import_target(callback.message, callback.from_user.id, state, data["suggested"])
 
 
 @dp.message(StateFilter(ImportPlaylist.name), F.text)
@@ -1155,7 +1160,45 @@ async def import_name_entered(message: Message, state: FSMContext):
     if not name or name.startswith("/") or len(name) > 50:
         await message.answer("Название — до 50 символов. Ещё раз:")
         return
-    await run_import(message, message.from_user.id, state, name)
+    await choose_import_target(message, message.from_user.id, state, name)
+
+
+async def choose_import_target(message: Message, user_id: int, state: FSMContext, name: str):
+    """Название свободно — импортируем. Занято — спрашиваем: добавить туда, новый или другое имя."""
+    existing = next((p for p in await get_user_playlists(user_id) if p["name"] == name), None)
+    if not existing:
+        await run_import(message, user_id, state, name)
+        return
+    await state.update_data(target_name=name, target_id=existing["id"])
+    builder = InlineKeyboardBuilder()
+    builder.button(text=f"➕ Добавить в «{name}»"[:60], callback_data="imp:merge")
+    builder.button(text="🆕 Создать отдельный плейлист", callback_data="imp:new")
+    builder.button(text="✏️ Другое название", callback_data="imp:rename")
+    builder.adjust(1)
+    await message.answer(
+        f"У вас уже есть плейлист «{name}». Что сделать с новыми треками?",
+        reply_markup=builder.as_markup(),
+    )
+
+
+@dp.callback_query(F.data.in_({"imp:merge", "imp:new", "imp:rename"}))
+async def import_target_chosen(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    if await state.get_state() != ImportPlaylist.name.state or not data.get("target_name"):
+        await callback.answer("Импорт уже завершён.", show_alert=True)
+        return
+    await callback.answer()
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+    if callback.data == "imp:rename":
+        await state.update_data(target_name=None, target_id=None)
+        await callback.message.answer("Напишите другое название плейлиста:")
+        return
+    mode = "merge" if callback.data == "imp:merge" else "new"
+    await run_import(callback.message, callback.from_user.id, state, data["target_name"],
+                     mode=mode, target_id=data.get("target_id"))
 
 
 async def find_song(item: dict) -> dict | None:
@@ -1181,7 +1224,9 @@ async def find_song(item: dict) -> dict | None:
     return {"video_id": pick["id"], "title": t, "performer": p, "duration": int(pick.get("duration") or 0)}
 
 
-async def run_import(message: Message, user_id: int, state: FSMContext, name: str):
+async def run_import(message: Message, user_id: int, state: FSMContext, name: str,
+                     mode: str = "new", target_id: int | None = None):
+    """mode="new" — новый плейлист (имя с « (2)», если занято); "merge" — добавить в target_id."""
     data = await state.get_data()
     items = data.get("items") or []
     await state.clear()
@@ -1233,17 +1278,24 @@ async def run_import(message: Message, user_id: int, state: FSMContext, name: st
     for r in found:
         if r["performer"] != "Unknown":
             known_meta[r["video_id"]] = (r["title"], r["performer"])
-    playlist_id, final_name = await create_playlist_unique(user_id, name)
-    added = await add_tracks_bulk(playlist_id, user_id, found)
-
-    text = f"✅ Плейлист «{final_name}»: найдено {added} из {total} треков."
+    target = await get_playlist(target_id, user_id) if mode == "merge" and target_id else None
+    if target:
+        playlist_id, final_name = target["id"], target["name"]
+        added = await add_tracks_bulk(playlist_id, user_id, found)
+        already = len(found) - added
+        text = (f"✅ В плейлист «{final_name}» добавлено {added} треков "
+                f"(найдено {len(found)} из {total}" + (f", уже были в нём: {already}" if already else "") + ").")
+    else:
+        playlist_id, final_name = await create_playlist_unique(user_id, name)
+        added = await add_tracks_bulk(playlist_id, user_id, found)
+        text = f"✅ Плейлист «{final_name}»: найдено {added} из {total} треков."
     if missed:
         shown = "\n".join(f"• {q}" for q in missed[:15])
         more = f"\n…и ещё {len(missed) - 15}" if len(missed) > 15 else ""
         text += f"\n\nНе нашлись ({len(missed)}):\n{shown}{more}"
-    text += "\n\nНажмите «▶️ Играть» — треки пойдут по порядку, недостающие скачаются по ходу."
+    text += "\n\n«📤 Прислать треки» — пришлю их в чат по порядку (недостающие скачаю по ходу)."
     builder = InlineKeyboardBuilder()
-    builder.button(text="▶️ Играть", callback_data=f"playpl:{playlist_id}:0")
+    builder.button(text="📤 Прислать треки", callback_data=f"playpl:{playlist_id}:0")
     builder.button(text="⚙️ Управление", callback_data=f"editpl:{playlist_id}")
     builder.adjust(2)
     try:
@@ -1406,7 +1458,7 @@ async def show_playlist(callback: CallbackQuery, playlist_id: int):
     builder = InlineKeyboardBuilder()
     rows = []
     if tracks:
-        builder.button(text="▶️ Играть", callback_data=f"playpl:{playlist_id}:0")
+        builder.button(text="📤 Прислать треки", callback_data=f"playpl:{playlist_id}:0")
         builder.button(text="🔀 Вперемешку", callback_data=f"shufpl:{playlist_id}")
         rows.append(2)
     if tracks:
@@ -1470,7 +1522,7 @@ async def play_playlist(callback: CallbackQuery):
     if not tracks:
         await callback.answer("Плейлист пуст или не найден.", show_alert=True)
         return
-    await callback.answer("▶️ Играю")
+    await callback.answer("📤 Присылаю треки")
     await log_activity(user_id)
     start_playback(callback.message, user_id, tracks, f"«{pl['name']}»", offset,
                    next_data=f"playpl:{playlist_id}:{{offset}}")
@@ -1507,7 +1559,7 @@ async def share_playlist(callback: CallbackQuery):
     builder.button(text="📤 Отправить другу", url=share_url)
     await callback.message.answer(
         f"🔗 Ссылка на плейлист «{pl['name']}»:\n{link}\n\n"
-        "Кто откроет — сможет послушать его и сохранить себе. Изменения в плейлисте "
+        "Кто откроет — сможет получить треки и сохранить плейлист себе. Изменения в плейлисте "
         "видны по той же ссылке.",
         reply_markup=builder.as_markup(),
         disable_web_page_preview=True,
@@ -1524,7 +1576,7 @@ async def show_shared_playlist(message: Message, user_id: int, code: str):
                       for i, t in enumerate(tracks[:10], 1))
     more = f"\n…и ещё {len(tracks) - 10}" if len(tracks) > 10 else ""
     builder = InlineKeyboardBuilder()
-    builder.button(text="▶️ Слушать", callback_data=f"shpl:{code}:0")
+    builder.button(text="📤 Прислать треки", callback_data=f"shpl:{code}:0")
     if shared["owner_id"] != user_id:
         builder.button(text="💾 Сохранить себе", callback_data=f"shsave:{code}")
     builder.adjust(2)
@@ -1541,7 +1593,7 @@ async def play_shared(callback: CallbackQuery):
     if not shared or not shared["tracks"]:
         await callback.answer("Плейлист удалён или пуст.", show_alert=True)
         return
-    await callback.answer("▶️ Играю")
+    await callback.answer("📤 Присылаю треки")
     await log_activity(callback.from_user.id)
     start_playback(callback.message, callback.from_user.id, shared["tracks"], f"«{shared['name']}»",
                    int(offset), next_data=f"shpl:{code}:{{offset}}")
@@ -1559,7 +1611,7 @@ async def save_shared(callback: CallbackQuery):
     added = await add_tracks_bulk(playlist_id, user_id, shared["tracks"])
     await callback.answer("💾 Сохранено")
     builder = InlineKeyboardBuilder()
-    builder.button(text="▶️ Играть", callback_data=f"playpl:{playlist_id}:0")
+    builder.button(text="📤 Прислать треки", callback_data=f"playpl:{playlist_id}:0")
     builder.button(text="⚙️ Управление", callback_data=f"editpl:{playlist_id}")
     await callback.message.answer(f"💾 Плейлист «{name}» ({added} треков) теперь у вас в «📋 Плейлисты».",
                                   reply_markup=builder.as_markup())

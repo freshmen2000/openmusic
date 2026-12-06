@@ -16,7 +16,7 @@ def test_clean_line_strips_numbering_durations_and_ui():
     # короткие, но настоящие названия остаются
     assert clean_line("Link") == "Link"
     assert clean_line("jealous(speed up)") == "jealous(speed up)"
-    assert clean_line("PICK IT UP (feat. A$AP R...") == "PICK IT UP (feat. A$AP R"   # «...» обрезки убирается
+    assert clean_line("PICK IT UP (feat. A$AP R...") == "PICK IT UP"   # обрезанная скобка убирается
 
 
 def test_split_artist_title():
@@ -78,3 +78,10 @@ def test_rows_keep_track_named_like_ui_word():
     # трек «Home» исполнителя Daughter не должен пропасть из-за слова «home» в интерфейсе
     items = rows_to_items([["Любимыетреки"], ["Home", "Daughter"], ["Главная Поиск Моя медиатека Создать"]])
     assert [(i["title"], i["artist"]) for i in items] == [("Home", "Daughter")]
+
+
+def test_clean_line_trims_cut_off_parenthesis():
+    # приложение обрезало длинное название: «DIEAGAIN (The Only Way T…»
+    assert clean_line("DIEAGAIN (The Only Way T") == "DIEAGAIN"
+    assert clean_line("Somebody That I Used To (feat. Kimbra)") == "Somebody That I Used To (feat. Kimbra)"
+    assert clean_line("(Intro") == "(Intro"          # без скобки ничего не осталось бы — не трогаем
