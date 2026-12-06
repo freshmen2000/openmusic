@@ -53,6 +53,9 @@
 - `run_import` → `find_song` (YouTube Music → `pick_best_song` или первый результат с совпадением слов ≥50%, иначе YouTube) → `create_playlist_unique` + `add_tracks_bulk`. Без скачивания.
 - Воспроизведение: `start_playback` → фоновая задача `_playback` на пользователя (`_playbacks`, ⏹ — `task.cancel()`): `playback_plan` → альбомы из кэша и `fetch_track` для недостающих строго по порядку, по `MAX_PLAY_TRACKS`=50, «Следующие» — `playpl:<id>:<offset>`.
 
+### Бэкапы (backup.py)
+- `backup_scheduler` (фоновая задача): старт — копия, если за сегодня нет; дальше ежедневно в `BACKUP_HOUR_UTC` → `run_backup`: `make_backup` (sqlite3 `backup()` → gzip → атомарный `os.replace`, `latest.db.gz`) → `verify_backup` (распаковка, `integrity_check`, счётчики) → `rotate` (`select_to_delete`: N последних + K понедельников). По понедельникам `send_document` первому админу.
+
 ### music_api.py
 - Deezer без ключа: `get_similar_artists` (рекомендации), `get_similar_tracks` (кнопка 🔁: `/search/track` → `/artist/{id}/radio`, запасной путь — топ-треки похожих исполнителей), `pick_varied` — не больше 2 треков от исполнителя.
 

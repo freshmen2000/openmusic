@@ -26,6 +26,8 @@ UI_WORDS = {
     "сегодня", "прослушиваний", "слушателей", "текст", "сортировка", "изменить",
     "мои", "мой", "мои треки", "liked", "your", "my", "вы", "вам",
     "недавно", "прослушанные", "прослушанное", "recently", "recent", "played", "history", "история",
+    "любимые", "избранное", "медиатека", "медиатеки", "создать", "create", "главное", "your library",
+    "подкасты", "аудиокниги", "podcasts", "audiobooks", "радио", "radio", "профиль", "profile",
 }
 
 SEPARATORS = (" — ", " – ", " - ", " −", " | ", " • ", " · ", "—", "–")
@@ -36,18 +38,24 @@ _NUMBERING = re.compile(r"^\s*(?:#?\d{1,3}[.)\]:]?|[-*•·▶►]+)\s+")
 _NOISE_CHARS = re.compile(r"[♥❤️♡🅴⋮…⋯›‹»«“”\"_=~<>]+")
 _LETTERS = re.compile(r"[A-Za-zА-Яа-яЁё]")
 _WORD3 = re.compile(r"[A-Za-zА-Яа-яЁё]{3,}")
+# Процент заряда рядом со временем или значками сети — строка состояния, а не трек
+_STATUS_BAR = re.compile(r"\d{1,3}\s?%.*\d{1,2}:\d{2}|\d{1,2}:\d{2}.*\d{1,3}\s?%|\b(?:volte|lte|4g|5g)\b", re.I)
 
 
 def clean_line(text: str) -> str | None:
     """Убирает нумерацию, длительности и мусор. None — если строка не похожа на трек."""
     if not text:
         return None
+    if _STATUS_BAR.search(text):
+        return None   # строка состояния телефона: «t2 VoLTE 57 % 16:45»
     line = _DURATION.sub(" ", text)
     line = _NOISE_CHARS.sub(" ", line)
     line = _NUMBERING.sub("", line)
     # одиночная «E» (explicit) и обрывки иконок по краям
     line = re.sub(r"(^|\s)[EЕ](\s|$)", " ", line)
     line = re.sub(r"\s+", " ", line).strip(" .,;:-|•·")
+    # одиночные строчные буквы по краям — обрывки обложек и значков («a Queen»)
+    line = re.sub(r"^(?:[a-zа-яё]\s+)+|(?:\s+[a-zа-яё])+$", "", line).strip()
     # Мусор со строки состояния и панели навигации телефона («® --- Да (5) е», «Oo Q BW &»):
     # нужно хотя бы одно слово от 3 букв и буквы — минимум половина символов
     if not _WORD3.search(line):
@@ -55,10 +63,32 @@ def clean_line(text: str) -> str | None:
     visible = line.replace(" ", "")
     if len(_LETTERS.findall(line)) < 0.5 * len(visible):
         return None
-    words = re.findall(r"[\wЁё']+", line.lower())
-    if words and all(w in UI_WORDS or w.isdigit() for w in words):
-        return None
     return line
+
+
+def _segments_into_ui_words(compact: str) -> bool:
+    """«любимыетреки» → любимые + треки: OCR склеил заголовок без пробела."""
+    if not compact:
+        return False
+    ok = [True] + [False] * len(compact)
+    for i in range(1, len(compact) + 1):
+        ok[i] = any(ok[j] and compact[j:i] in UI_WORDS for j in range(max(0, i - 15), i))
+    return ok[-1]
+
+
+def is_ui_line(line: str) -> bool:
+    """Строка интерфейса приложения: заголовок экрана, кнопки, панель навигации.
+
+    Смотрим только слова от 3 букв: обрывки иконок («qJ O O (n) Q +») не мешают
+    распознать «Главная Поиск Моя медиатека Создать».
+    """
+    words = [w for w in re.findall(r"[\wЁё']+", line.lower()) if len(w) >= 3 and not w.isdigit()]
+    if not words:
+        return True
+    if all(w in UI_WORDS for w in words):
+        return True
+    compact = "".join(re.findall(r"[a-zа-яё]+", line.lower()))
+    return _segments_into_ui_words(compact)
 
 
 def split_artist_title(line: str) -> tuple[str, str]:
@@ -81,7 +111,7 @@ def parse_text_list(text: str) -> list[dict]:
     items, seen = [], set()
     for raw in (text or "").splitlines():
         line = clean_line(raw)
-        if not line:
+        if not line or is_ui_line(line):
             continue
         artist, title = split_artist_title(line)
         item = make_item(artist, title)
@@ -104,8 +134,13 @@ def rows_to_items(rows: list[list[str]]) -> list[dict]:
     items, seen = [], set()
     for row in rows:
         parts = [p for p in (clean_line(t) for t in row) if p]
-        if not parts:
-            continue
+        meaningful = [p for p in parts if not is_ui_line(p)]
+        if not meaningful:
+            continue          # заголовок экрана, кнопки, панель навигации
+        if len(meaningful) >= 2:
+            parts = meaningful
+        # одна «настоящая» строка + строка-«интерфейс» — это может быть трек «Home» от «Daughter»:
+        # тогда оставляем обе
         if len(parts) == 1:
             artist, title = split_artist_title(parts[0])
         else:

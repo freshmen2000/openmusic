@@ -56,9 +56,10 @@ def test_screenshot_end_to_end(tmp_path, dark):
     bold = ImageFont.truetype(str(FONTS / "DejaVuSans-Bold.ttf"), 44)
     reg = ImageFont.truetype(str(FONTS / "DejaVuSans.ttf"), 36)
     bg, fg, sub = ((18, 18, 18), (255, 255, 255), (170, 170, 170)) if dark else ((255,) * 3, (0,) * 3, (110,) * 3)
-    img = Image.new("RGB", (1080, 1400), bg)
+    img = Image.new("RGB", (1080, 1700), bg)
     d = ImageDraw.Draw(img)
-    d.text((48, 120), "Liked Songs", font=bold, fill=fg)
+    d.text((300, 20), "t2 VoLTE  57 %  16:45", font=reg, fill=fg)          # строка состояния
+    d.text((180, 100), "Любимые треки", font=bold, fill=fg)               # заголовок экрана
     d.text((48, 200), "Shuffle", font=bold, fill=(30, 215, 96))
     tracks = [("Bohemian Rhapsody", "Queen"), ("Группа крови", "Кино"), ("Wonderwall", "Oasis"),
               ("Кукла колдуна", "Король и Шут")]
@@ -69,9 +70,14 @@ def test_screenshot_end_to_end(tmp_path, dark):
         d.text((210, y + 78), artist, font=reg, fill=sub)
         d.text((930, y + 45), "3:58", font=reg, fill=sub)
         y += 190
+    # нижняя панель навигации приложения
+    for x, label in ((40, "Главная"), (300, "Поиск"), (520, "Моя медиатека"), (880, "Создать")):
+        d.text((x, 1600), label, font=reg, fill=sub)
     path = tmp_path / "shot.png"
     img.save(path)
 
     queries = [i["query"].lower() for i in rows_to_items(screenshot_rows(str(path)))]
     for title, artist in tracks:
         assert any(title.lower() in q and artist.lower() in q for q in queries), (title, queries)
+    # ни строка состояния, ни заголовок, ни панель навигации треками не стали
+    assert len(queries) == len(tracks), queries

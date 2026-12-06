@@ -137,6 +137,54 @@ ssh -i ~/.ssh/openmusic_deploy deploy@213.193.199.84
 
 Новые треки в inline сначала загружаются в служебный чат: по умолчанию — личка первого админа (сообщение тут же удаляется, уведомления нет). Можно завести приватный канал, добавить бота админом и указать его id в `STORAGE_CHAT_ID`.
 
+## Бэкапы базы (с v1.7)
+
+Что происходит само:
+- каждую ночь в 04:00 МСК бот делает согласованную копию `data/cache.db` (sqlite backup API — корректно, даже если в этот момент идёт запись), сжимает и проверяет её (`integrity_check`);
+- хранит на VPS в `data/backups/` 7 последних дней и 4 понедельника, `latest.db.gz` — всегда самая свежая;
+- по понедельникам присылает файл первому админу в Telegram — это копия **вне VPS**;
+- сразу после запуска (деплоя) делает копию, если за сегодня её ещё нет;
+- если бэкап не удался — приходит «⚠️ ERROR».
+
+Вручную: команда `/backup` (только админам) — копия прямо сейчас и файл в чат.
+
+### Восстановление
+
+```bash
+cd /opt/music_bot
+sudo docker compose stop
+cp data/cache.db data/cache.db.broken-$(date +%F) 2>/dev/null || true
+rm -f data/cache.db-wal data/cache.db-shm
+gunzip -c data/backups/latest.db.gz > data/cache.db      # или файл из Telegram: scp на VPS → gunzip -c
+sudo docker compose start
+```
+
+### Копия домой на devbox (по желанию)
+
+На VPS — пользователь `backup`, ключ которого умеет только выдать `latest.db.gz`:
+
+```bash
+sudo adduser --system --group --home /home/backup --shell /bin/sh backup
+sudo install -d -m 700 -o backup -g backup /home/backup/.ssh
+```
+
+На devbox — ключ и строка для VPS:
+
+```bash
+ssh-keygen -t ed25519 -N "" -C "openmusic-backup-pull" -f ~/.ssh/openmusic_backup
+printf 'command="cat /opt/music_bot/data/backups/latest.db.gz",restrict %s\n' "$(cat ~/.ssh/openmusic_backup.pub)"
+```
+
+Эту строку — в `/home/backup/.ssh/authorized_keys` на VPS (`sudo nano`, затем `sudo chown backup:backup` и `sudo chmod 600`). Проверка и cron на devbox:
+
+```bash
+~/openmusic/deploy/backup-pull.sh          # OK: ~/backups/openmusic/cache-ГГГГ-ММ-ДД.db.gz
+crontab -e
+# 30 5 * * * $HOME/openmusic/deploy/backup-pull.sh >> $HOME/backups/openmusic/pull.log 2>&1
+```
+
+Этот ключ не секрет для GitHub — он хранится только на devbox.
+
 ## Первая установка с нуля (новый сервер)
 
 Docker, swap 1 ГБ, затем:

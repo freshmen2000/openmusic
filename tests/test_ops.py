@@ -75,3 +75,19 @@ def test_alert_flow_ignores_own_logger():
 
     sent = asyncio.run(run())
     assert len(sent) == 1 and "real error" in sent[0]
+
+
+def test_network_noise_filter_passes_only_bursts():
+    from ops import NetworkNoiseFilter
+
+    f = NetworkNoiseFilter(threshold=3, window=300)
+
+    def net(msg="Failed to fetch updates - TelegramNetworkError: Cannot connect to host"):
+        return logging.LogRecord("aiogram.dispatcher", logging.ERROR, __file__, 1, msg, None, None)
+
+    assert f.filter(net(), now=0) is False        # первый сбой — молчим
+    assert f.filter(net(), now=10) is False       # второй — молчим
+    assert f.filter(net(), now=20) is True        # третий за 5 минут — сообщаем
+    assert f.filter(_record("обычная ошибка"), now=21) is True   # остальные ошибки не трогаем
+    f2 = NetworkNoiseFilter(threshold=3, window=300)
+    assert [f2.filter(net(), now=t) for t in (0, 400, 800)] == [False, False, False]   # редкие сбои

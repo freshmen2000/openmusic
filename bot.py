@@ -9,7 +9,8 @@ from pathlib import Path
 
 import yt_dlp
 from aiogram import Bot, Dispatcher, F
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -30,6 +31,9 @@ from aiogram.types import (
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from dotenv import load_dotenv
+
+import database
+from backup import human_size, make_backup, rotate, verify_backup
 
 from database import (
     add_to_history,
@@ -55,7 +59,7 @@ from database import (
     save_cache,
 )
 from downloader import MAX_DURATION, Downloader, TooLongError
-from ops import AdminAlertHandler, RateLimiter
+from ops import AdminAlertHandler, NetworkNoiseFilter, RateLimiter
 from importer import (
     MAX_IMPORT_TRACKS,
     detect_link,
@@ -84,7 +88,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 MAX_WORKERS = int(os.getenv("MAX_WORKERS", "2"))
 MAX_FILE_SIZE = 50 * 1024 * 1024  # лимит Telegram Bot API
 MAX_PLAY_TRACKS = 50  # сколько треков максимум отправлять за раз в «Воспроизвести»
-VERSION = "1.6.2"
+VERSION = "1.7"
 
 # Таймауты, чтобы бот не молчал, если YouTube завис
 SEARCH_TIMEOUT = 25      # поиск на YouTube / YouTube Music, сек
@@ -122,12 +126,32 @@ try:
 except OSError as e:
     logger.warning("Логи в файл недоступны (%s), пишу только в stdout", e)
 
-bot = Bot(token=BOT_TOKEN)
+class RetrySession(AiohttpSession):
+    """Повторяет запрос к Telegram, если соединение не установилось (запрос точно не дошёл).
+
+    Сбои вида «Cannot connect to host api.telegram.org [Connection reset by peer]»
+    на VPS случаются на секунду-другую; повтор через 1–5 с почти всегда проходит.
+    Ошибки после отправки не повторяем — иначе можно продублировать сообщение.
+    """
+
+    async def make_request(self, bot, method, timeout=None):
+        for attempt in range(3):
+            try:
+                return await super().make_request(bot, method, timeout)
+            except TelegramNetworkError as e:
+                if "Cannot connect to host" not in str(e) or attempt == 2:
+                    raise
+                logger.warning("Telegram недоступен (%s), повтор через %d с", e, 1 + 2 * attempt)
+                await asyncio.sleep(1 + 2 * attempt)
+
+
+bot = Bot(token=BOT_TOKEN, session=RetrySession())
 dp = Dispatcher()
 downloader = Downloader(max_workers=MAX_WORKERS)
 
 # Ошибки уровня ERROR уходят админам в Telegram
 alert_handler = AdminAlertHandler(throttle=600, max_per_hour=20)
+alert_handler.addFilter(NetworkNoiseFilter(threshold=3, window=300))   # одиночные сетевые сбои — не тревога
 logging.getLogger().addHandler(alert_handler)
 
 
@@ -173,6 +197,12 @@ MAX_RECOGNIZE_FILE = 20 * 1024 * 1024
 # личка первого админа, сообщение сразу удаляется), чтобы получить file_id
 STORAGE_CHAT_ID = int(os.getenv("STORAGE_CHAT_ID") or (min(ADMIN_IDS) if ADMIN_IDS else 0))
 inline_limiter = RateLimiter(int(os.getenv("LIMIT_INLINE_PER_MIN", "40")), 60)
+
+# Бэкап базы: каждую ночь копия в data/backups, раз в неделю — файл админу в Telegram
+BACKUP_HOUR_UTC = int(os.getenv("BACKUP_HOUR_UTC", "1"))         # 01:00 UTC = 04:00 МСК
+BACKUP_SEND = os.getenv("BACKUP_SEND", "weekly").lower()           # weekly | daily | off
+BACKUP_KEEP_DAILY = int(os.getenv("BACKUP_KEEP_DAILY", "7"))
+BACKUP_KEEP_WEEKLY = int(os.getenv("BACKUP_KEEP_WEEKLY", "4"))
 
 
 class TooBigError(Exception):
@@ -524,6 +554,20 @@ async def cmd_history(message: Message, state: FSMContext):
         "🕘 Недавно слушали:\n\n" + "\n".join(lines)[:3800],
         reply_markup=builder.as_markup(),
     )
+
+
+@dp.message(Command("backup"))
+async def cmd_backup(message: Message):
+    """Админ: сделать бэкап прямо сейчас и прислать файл."""
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    status = await message.answer("🗄 Делаю бэкап базы…")
+    try:
+        await run_backup(send_to=message.chat.id)
+        await status.delete()
+    except Exception as e:
+        logger.exception("manual backup failed")
+        await status.edit_text(f"❌ Бэкап не удался: {e}")
 
 
 @dp.message(Command("stats"))
@@ -1684,6 +1728,59 @@ async def notify_admins(text: str):
             logging.getLogger("alerts").warning("Админ %s недоступен: %s", admin_id, e)
 
 
+def backup_dir() -> Path:
+    return Path(database.DB_PATH).parent / "backups"
+
+
+async def run_backup(send_to: int | None = None) -> Path:
+    """Копия базы → проверка → ротация; при send_to — файл в Telegram."""
+    path = await asyncio.to_thread(make_backup, database.DB_PATH, str(backup_dir()))
+    stats = await asyncio.to_thread(verify_backup, str(path))
+    removed = await asyncio.to_thread(rotate, str(backup_dir()), BACKUP_KEEP_DAILY, BACKUP_KEEP_WEEKLY)
+    logger.info("backup %s ok: %s, removed %d old", path.name, stats, len(removed))
+    if send_to:
+        caption = (
+            f"🗄 Бэкап OpenMusic {path.name[6:16]}\n"
+            f"Плейлистов: {stats['playlists']}, треков в них: {stats['tracks']}\n"
+            f"Треков в кэше: {stats['cached']}, пользователей: {stats['users']}\n"
+            f"Размер: {human_size(stats['size'])}. Проверка целостности пройдена ✅\n\n"
+            "Восстановление — DEPLOY.md, раздел «Бэкапы»."
+        )
+        await bot.send_document(
+            send_to, FSInputFile(path, filename=f"openmusic-{path.name}"),
+            caption=caption, disable_notification=True,
+        )
+    return path
+
+
+_background: set[asyncio.Task] = set()
+
+
+async def backup_scheduler():
+    """Каждый день в BACKUP_HOUR_UTC: бэкап; по понедельникам (или ежедневно) — файл первому админу."""
+    from datetime import datetime, timedelta, timezone
+
+    # Сразу после запуска — бэкап, если за сегодня его ещё нет (например, после деплоя)
+    today = datetime.now(timezone.utc).date().isoformat()
+    if not (backup_dir() / f"cache-{today}.db.gz").exists():
+        try:
+            await run_backup()
+        except Exception:
+            logger.exception("Стартовый бэкап базы не удался")
+
+    while True:
+        now = datetime.now(timezone.utc)
+        run_at = now.replace(hour=BACKUP_HOUR_UTC, minute=0, second=0, microsecond=0)
+        if run_at <= now:
+            run_at += timedelta(days=1)
+        await asyncio.sleep((run_at - now).total_seconds())
+        send = BACKUP_SEND == "daily" or (BACKUP_SEND == "weekly" and run_at.weekday() == 0)
+        try:
+            await run_backup(send_to=min(ADMIN_IDS) if send and ADMIN_IDS else None)
+        except Exception:
+            logger.exception("Ночной бэкап базы не удался")   # ERROR → оповещение админу
+
+
 async def cleanup_limiters():
     while True:
         await asyncio.sleep(600)
@@ -1723,7 +1820,11 @@ async def main():
     if ADMIN_IDS:
         alert_handler.start(notify_admins)
         await notify_admins(f"✅ OpenMusic v{VERSION} запущен")
-    asyncio.create_task(cleanup_limiters(), name="limiters-cleanup")
+    # Держим ссылки на фоновые задачи, иначе сборщик мусора может их удалить
+    _background.update({
+        asyncio.create_task(cleanup_limiters(), name="limiters-cleanup"),
+        asyncio.create_task(backup_scheduler(), name="backup-scheduler"),
+    })
     await downloader.start()
     logger.info("Bot starting polling...")
     try:

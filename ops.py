@@ -117,3 +117,30 @@ class AdminAlertHandler(logging.Handler):
     async def stop(self):
         if self._task:
             self._task.cancel()
+
+
+class NetworkNoiseFilter(logging.Filter):
+    """Не пересылает админу одиночные сетевые сбои (Telegram на секунду недоступен).
+
+    Пропускает такую ошибку, только если за window секунд их набралось threshold —
+    это уже не случайный сбой, а проблема со связью у сервера.
+    """
+
+    NAMES = ("TelegramNetworkError", "ClientConnectorError", "ServerDisconnectedError",
+             "ClientOSError", "Connection reset by peer")
+
+    def __init__(self, threshold: int = 3, window: float = 300):
+        super().__init__()
+        self._limiter = RateLimiter(threshold - 1, window)
+
+    def _is_network(self, record: logging.LogRecord) -> bool:
+        if record.exc_info and record.exc_info[0] and record.exc_info[0].__name__ in self.NAMES:
+            return True
+        message = record.getMessage()
+        return any(name in message for name in self.NAMES)
+
+    def filter(self, record: logging.LogRecord, now: float | None = None) -> bool:
+        if not self._is_network(record):
+            return True
+        # check() возвращает 0, пока событий меньше лимита: значит, это ещё «одиночный» сбой
+        return self._limiter.check("network", now) > 0
