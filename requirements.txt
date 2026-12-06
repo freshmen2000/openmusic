@@ -8,3 +8,7 @@ aiohttp>=3.9.0
 shazamio>=0.8.1
 # Поиск релизных треков в YouTube Music (неофициальный API)
 ytmusicapi>=1.10
+# Импорт плейлистов: OCR скриншотов (нужен tesseract-ocr в системе) и Яндекс Музыка
+pytesseract>=0.3.10
+Pillow>=10.0
+yandex-music>=2.2

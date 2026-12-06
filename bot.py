@@ -4,6 +4,7 @@ import os
 import random
 import tempfile
 from collections import defaultdict
+from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -34,7 +35,9 @@ from dotenv import load_dotenv
 from database import (
     add_to_history,
     add_track_to_playlist,
+    add_tracks_bulk,
     create_playlist,
+    create_playlist_unique,
     delete_playlist,
     get_all_user_tracks,
     get_cached,
@@ -53,7 +56,23 @@ from database import (
 )
 from downloader import MAX_DURATION, Downloader, TooLongError
 from ops import AdminAlertHandler, RateLimiter
-from tracks import caption_for, extract_title_performer, fmt_duration, pick_best, pick_best_song
+from importer import (
+    MAX_IMPORT_TRACKS,
+    detect_link,
+    fetch_youtube_playlist_sync,
+    fetch_yandex_sync,
+    parse_text_list,
+    rows_to_items,
+)
+from ocr import screenshot_rows
+from tracks import (
+    caption_for,
+    extract_title_performer,
+    fmt_duration,
+    pick_best,
+    pick_best_song,
+    text_overlap,
+)
 from ytmusic import search_songs_sync
 from music_api import get_similar_artists, get_similar_tracks
 from recognizer import find_lyrics_url, genius_token, recognize_file, search_by_lyrics
@@ -64,7 +83,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 MAX_WORKERS = int(os.getenv("MAX_WORKERS", "2"))
 MAX_FILE_SIZE = 50 * 1024 * 1024  # лимит Telegram Bot API
 MAX_PLAY_TRACKS = 50  # сколько треков максимум отправлять за раз в «Воспроизвести»
-VERSION = "1.5"
+VERSION = "1.6"
 
 # Таймауты, чтобы бот не молчал, если YouTube завис
 SEARCH_TIMEOUT = 25      # поиск на YouTube / YouTube Music, сек
@@ -144,6 +163,7 @@ BTN_RECOMMEND = "🎯 Рекомендации"
 BTN_SHUFFLE = "🔀 Перемешать всё"
 BTN_LYRICS = "🔤 По словам"
 BTN_RECOGNIZE = "🎤 Узнать песню"
+BTN_IMPORT = "📥 Импорт плейлиста"
 
 # Telegram отдаёт ботам файлы до 20 МБ
 MAX_RECOGNIZE_FILE = 20 * 1024 * 1024
@@ -166,12 +186,18 @@ class LyricsSearch(StatesGroup):
     text = State()
 
 
+class ImportPlaylist(StatesGroup):
+    collect = State()   # собираем треки: скриншоты, ссылки, текст
+    name = State()      # спрашиваем название плейлиста
+
+
 def get_main_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text=BTN_PLAYLISTS), KeyboardButton(text=BTN_NEW)],
             [KeyboardButton(text=BTN_RECOMMEND), KeyboardButton(text=BTN_SHUFFLE)],
             [KeyboardButton(text=BTN_LYRICS), KeyboardButton(text=BTN_RECOGNIZE)],
+            [KeyboardButton(text=BTN_IMPORT)],
         ],
         resize_keyboard=True,
         input_field_placeholder="Название песни или исполнителя...",
@@ -284,13 +310,18 @@ def playlists_keyboard(playlists: list) -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-async def send_tracks(message: Message, tracks: list) -> int:
-    """Отправляет треки из кэша альбомами по 10 (меньше сообщений, нет FloodWait)."""
-    cached = []
+async def send_tracks(message: Message, tracks: list) -> tuple[int, list]:
+    """Отправляет треки из кэша альбомами по 10 (меньше сообщений, нет FloodWait).
+
+    Возвращает (сколько отправлено, треки, которых нет в кэше — их надо догрузить).
+    """
+    cached, missing = [], []
     for t in tracks[:MAX_PLAY_TRACKS]:
         c = await get_cached(t["video_id"])
         if c and c.get("file_id"):
             cached.append(c)
+        else:
+            missing.append(t)
 
     for i in range(0, len(cached), 10):
         chunk = cached[i : i + 10]
@@ -311,7 +342,49 @@ async def send_tracks(message: Message, tracks: list) -> int:
         except Exception:
             logger.exception("send_tracks failed")
         await asyncio.sleep(1)
-    return len(cached)
+    return len(cached), missing
+
+
+LAZY_BATCH = 10            # сколько недостающих треков догружать за одно нажатие
+_lazy_busy: set[int] = set()
+
+
+async def deliver_missing(message: Message, user_id: int, missing: list) -> int:
+    """Догружает треки, которых ещё нет в кэше (например, после импорта). Возвращает остаток."""
+    if not missing:
+        return 0
+    if user_id in _lazy_busy:
+        await message.answer("⏳ Уже догружаю треки, подождите.")
+        return len(missing)
+    _lazy_busy.add(user_id)
+    batch, rest = missing[:LAZY_BATCH], len(missing) - LAZY_BATCH
+    status = await message.answer(f"⬇️ Догружаю треки, которых ещё нет у бота: 0 из {len(batch)}…")
+    failed = 0
+    try:
+        for i, t in enumerate(batch, 1):
+            vid = t["video_id"]
+            if t.get("title") and t.get("performer") not in (None, "", "Unknown") and vid not in known_meta:
+                known_meta[vid] = (t["title"][:64], t["performer"][:64])
+            try:
+                cached, sent = await fetch_track(vid, message.chat.id, track_keyboard(vid))
+                if sent is None:
+                    await send_cached_audio(message, cached)
+            except Exception as e:
+                failed += 1
+                logger.warning("lazy download failed for %s: %s", vid, e)
+            try:
+                await status.edit_text(f"⬇️ Догружаю треки, которых ещё нет у бота: {i} из {len(batch)}…")
+            except Exception:
+                pass
+    finally:
+        _lazy_busy.discard(user_id)
+        try:
+            await status.delete()
+        except Exception:
+            pass
+    if failed:
+        await message.answer(f"⚠️ Не удалось загрузить треков: {failed}.")
+    return max(0, rest)
 
 
 async def handle_search(message: Message, user_id: int, query: str, source: str = "ytm"):
@@ -483,8 +556,10 @@ async def btn_shuffle_all(message: Message, state: FSMContext):
         return
     random.shuffle(tracks)
     await message.answer(f"🔀 Перемешиваю {min(len(tracks), MAX_PLAY_TRACKS)} треков...")
-    await send_tracks(message, tracks)
-    await message.answer("✅ Готово.")
+    _, missing = await send_tracks(message, tracks)
+    rest = await deliver_missing(message, user_id, missing)
+    tail = f" Ещё {rest} треков догружу при следующем нажатии." if rest else ""
+    await message.answer(f"✅ Готово.{tail}")
 
 
 @dp.message(F.text == BTN_LYRICS)
@@ -598,6 +673,301 @@ async def handle_recording(message: Message, state: FSMContext):
     # Кнопка «Другие версии» — на случай, если автоматически выбралась не та запись
     await status.edit_text(f"🎵 Это {name}", reply_markup=alt_keyboard(0))
     await auto_deliver(message, user_id, song_query(song), song["artist"], song["title"])
+
+
+# --- Импорт плейлиста ---
+
+IMPORT_HELP = (
+    "📥 <b>Импорт плейлиста</b>\n\n"
+    "Пришлите любым способом, можно комбинировать:\n"
+    "• <b>скриншоты</b> списка треков — можно несколько сразу (Spotify, VK Музыка, Apple Music, Яндекс…);\n"
+    "• <b>ссылку</b> на плейлист YouTube / YouTube Music или на публичный плейлист / альбом Яндекс Музыки;\n"
+    "• <b>список текстом</b>: «Исполнитель — Песня», по строке на трек.\n\n"
+    "Когда всё отправите, нажмите «✅ Готово»."
+)
+_import_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+_import_running: set[int] = set()
+
+
+def import_keyboard() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="✅ Готово", callback_data="imp:done")
+    builder.button(text="❌ Отмена", callback_data="imp:cancel")
+    builder.adjust(2)
+    return builder.as_markup()
+
+
+@dp.message(Command("import"))
+@dp.message(F.text == BTN_IMPORT)
+async def start_import(message: Message, state: FSMContext):
+    await state.set_state(ImportPlaylist.collect)
+    await state.update_data(items=[], suggested=None, status_id=None)
+    await message.answer(IMPORT_HELP, parse_mode="HTML", reply_markup=import_keyboard())
+
+
+async def add_import_items(message: Message, state: FSMContext, items: list[dict], suggested: str | None = None):
+    """Добавляет треки в собираемый список и обновляет одно сообщение-счётчик."""
+    user_id = message.from_user.id
+    async with _import_locks[user_id]:   # альбом скриншотов приходит параллельно
+        data = await state.get_data()
+        collected = data.get("items") or []
+        seen = {(i.get("video_id") or i["query"]).lower() for i in collected}
+        added = 0
+        for item in items:
+            key = (item.get("video_id") or item["query"]).lower()
+            if key in seen or len(collected) >= MAX_IMPORT_TRACKS:
+                continue
+            seen.add(key)
+            collected.append(item)
+            added += 1
+        update = {"items": collected}
+        if suggested and not data.get("suggested"):
+            update["suggested"] = suggested
+        text = (
+            f"📥 Собрано треков: <b>{len(collected)}</b> (+{added}).\n"
+            "Можно прислать ещё или нажать «✅ Готово»."
+        )
+        if len(collected) >= MAX_IMPORT_TRACKS:
+            text += f"\n\nДостигнут лимит: {MAX_IMPORT_TRACKS} треков за один импорт."
+        status_id = data.get("status_id")
+        edited = False
+        if status_id:
+            try:
+                await bot.edit_message_text(
+                    text, chat_id=message.chat.id, message_id=status_id,
+                    parse_mode="HTML", reply_markup=import_keyboard(),
+                )
+                edited = True
+            except Exception:
+                pass
+        if not edited:
+            sent = await message.answer(text, parse_mode="HTML", reply_markup=import_keyboard())
+            update["status_id"] = sent.message_id
+        await state.update_data(**update)
+    return added
+
+
+@dp.message(StateFilter(ImportPlaylist.collect), F.photo | F.document.mime_type.startswith("image/"))
+async def import_screenshot(message: Message, state: FSMContext):
+    media = message.photo[-1] if message.photo else message.document
+    await bot.send_chat_action(message.chat.id, "typing")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "shot"
+        await bot.download(media, destination=path)
+        try:
+            rows = await asyncio.wait_for(asyncio.to_thread(screenshot_rows, str(path)), 90)
+        except TimeoutError:
+            rows = []
+    items = rows_to_items(rows)
+    if not items:
+        await message.reply(
+            "🤔 На этом скриншоте не нашёл треков. Лучше присылать скриншот самого списка, "
+            "без размытия и сильного масштабирования."
+        )
+        return
+    await add_import_items(message, state, items)
+
+
+async def _fetch_link(kind: str, url: str) -> tuple[str, list[dict]]:
+    func = fetch_youtube_playlist_sync if kind == "youtube" else fetch_yandex_sync
+    return await asyncio.wait_for(asyncio.to_thread(func, url), 90)
+
+
+@dp.message(StateFilter(ImportPlaylist.collect), F.text)
+async def import_text(message: Message, state: FSMContext):
+    text = message.text.strip()
+    if text.startswith("/"):
+        return
+    link = detect_link(text)
+    if link:
+        kind, url = link
+        if kind in ("spotify", "vk"):
+            service = "Spotify" if kind == "spotify" else "VK Музыка"
+            await message.answer(
+                f"😔 {service} не даёт сторонним ботам читать плейлисты по ссылке.\n"
+                "Пришлите <b>скриншоты</b> списка треков или список текстом — так сработает.",
+                parse_mode="HTML",
+            )
+            return
+        if kind == "other":
+            await message.answer(
+                "По ссылке умею только YouTube / YouTube Music и Яндекс Музыку. "
+                "Для других сервисов пришлите скриншоты или список текстом."
+            )
+            return
+        await bot.send_chat_action(message.chat.id, "typing")
+        try:
+            name, items = await _fetch_link(kind, url)
+        except Exception as e:
+            logger.warning("import link failed (%s): %s", url, e)
+            hint = (
+                "Проверьте, что плейлист публичный: в Яндекс Музыке — «Настройки → Публичный доступ "
+                "к моей фонотеке». Ссылки вида music.yandex.ru/users/…/playlists/… и /album/… работают."
+                if kind == "yandex" else "Проверьте, что плейлист открыт по ссылке."
+            )
+            await message.answer(f"😔 Не получилось открыть плейлист. {hint}\nИли пришлите скриншоты.")
+            return
+        if not items:
+            await message.answer("В этом плейлисте не нашёл треков.")
+            return
+        await add_import_items(message, state, items, suggested=name)
+        return
+
+    items = parse_text_list(text)
+    if not items:
+        await message.answer("Не нашёл в сообщении треков. Формат: «Исполнитель — Песня», по строке на трек.")
+        return
+    await add_import_items(message, state, items)
+
+
+@dp.callback_query(F.data == "imp:cancel")
+async def import_cancel(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer()
+    await callback.message.edit_text("Импорт отменён.")
+
+
+@dp.callback_query(F.data == "imp:done")
+async def import_done(callback: CallbackQuery, state: FSMContext):
+    if await state.get_state() != ImportPlaylist.collect.state:
+        await callback.answer("Импорт уже завершён или отменён.", show_alert=True)
+        return
+    data = await state.get_data()
+    if not data.get("items"):
+        await callback.answer("Пока ничего не собрано — пришлите скриншоты, ссылку или список.", show_alert=True)
+        return
+    suggested = (data.get("suggested") or f"Импорт {datetime.now():%d.%m}")[:50]
+    await state.update_data(suggested=suggested)
+    await state.set_state(ImportPlaylist.name)
+    await callback.answer()
+    builder = InlineKeyboardBuilder()
+    builder.button(text=f"Оставить «{suggested}»"[:60], callback_data="imp:name")
+    await callback.message.answer(
+        f"Собрано треков: {len(data['items'])}. Как назвать плейлист? Напишите название или нажмите кнопку.",
+        reply_markup=builder.as_markup(),
+    )
+
+
+@dp.callback_query(F.data == "imp:name")
+async def import_default_name(callback: CallbackQuery, state: FSMContext):
+    if await state.get_state() != ImportPlaylist.name.state:
+        await callback.answer("Импорт уже завершён.", show_alert=True)
+        return
+    await callback.answer()
+    data = await state.get_data()
+    await run_import(callback.message, callback.from_user.id, state, data.get("suggested") or "Импорт")
+
+
+@dp.message(StateFilter(ImportPlaylist.name), F.text)
+async def import_name_entered(message: Message, state: FSMContext):
+    name = message.text.strip()
+    if not name or name.startswith("/") or len(name) > 50:
+        await message.answer("Название — до 50 символов. Ещё раз:")
+        return
+    await run_import(message, message.from_user.id, state, name)
+
+
+async def find_song(item: dict) -> dict | None:
+    """Ищет трек импорта: релиз в YouTube Music, иначе лучшая версия на YouTube."""
+    query, artist, title = item["query"], item.get("artist") or "", item.get("title") or ""
+    songs = await search_releases(query, 5)
+    best = pick_best_song(songs, artist, title, MAX_DURATION) if artist and title else None
+    if not best and songs and text_overlap(query, f"{songs[0]['artist']} {songs[0]['title']}") >= 0.5:
+        best = songs[0]
+    if best:
+        return {"video_id": best["id"], "title": best["title"][:64],
+                "performer": (best["artist"] or "Unknown")[:64], "duration": best["duration"]}
+    try:
+        results = await search_youtube(query, 3)
+    except Exception:
+        return None
+    pick = pick_best(results, artist, title, MAX_DURATION) if artist and title else None
+    if not pick:
+        pick = next((r for r in results if text_overlap(query, r.get("title", "")) >= 0.5), None)
+    if not pick:
+        return None
+    t, p = extract_title_performer(pick)
+    return {"video_id": pick["id"], "title": t, "performer": p, "duration": int(pick.get("duration") or 0)}
+
+
+async def run_import(message: Message, user_id: int, state: FSMContext, name: str):
+    data = await state.get_data()
+    items = data.get("items") or []
+    await state.clear()
+    if user_id in _import_running:
+        await message.answer("⏳ Предыдущий импорт ещё идёт, подождите.")
+        return
+    _import_running.add(user_id)
+    await log_activity(user_id)
+    total = len(items)
+    status = await message.answer(f"🔎 Ищу треки: 0 из {total}…")
+    results: list[dict | None] = [None] * total
+    done = 0
+    sem = asyncio.Semaphore(4)
+
+    async def worker(i: int, item: dict):
+        nonlocal done
+        async with sem:
+            if item.get("video_id"):
+                results[i] = {"video_id": item["video_id"], "title": item["title"][:64],
+                              "performer": (item.get("artist") or "Unknown")[:64],
+                              "duration": item.get("duration") or 0}
+            else:
+                try:
+                    results[i] = await find_song(item)
+                except Exception:
+                    logger.exception("import search failed for %r", item.get("query"))
+            done += 1
+
+    async def progress():
+        while done < total:
+            await asyncio.sleep(3)
+            try:
+                await status.edit_text(f"🔎 Ищу треки: {done} из {total}…")
+            except Exception:
+                pass
+
+    progress_task = asyncio.create_task(progress())
+    try:
+        await asyncio.gather(*(worker(i, it) for i, it in enumerate(items)))
+    finally:
+        progress_task.cancel()
+        _import_running.discard(user_id)
+
+    found = [r for r in results if r]
+    missed = [items[i]["query"] for i, r in enumerate(results) if not r]
+    if not found:
+        await status.edit_text("😔 Не нашёл ни одного трека. Попробуйте другой скриншот или список текстом.")
+        return
+    for r in found:
+        if r["performer"] != "Unknown":
+            known_meta[r["video_id"]] = (r["title"], r["performer"])
+    playlist_id, final_name = await create_playlist_unique(user_id, name)
+    added = await add_tracks_bulk(playlist_id, user_id, found)
+
+    text = f"✅ Плейлист «{final_name}»: найдено {added} из {total} треков."
+    if missed:
+        shown = "\n".join(f"• {q}" for q in missed[:15])
+        more = f"\n…и ещё {len(missed) - 15}" if len(missed) > 15 else ""
+        text += f"\n\nНе нашлись ({len(missed)}):\n{shown}{more}"
+    text += "\n\nТреки скачаются при первом воспроизведении."
+    builder = InlineKeyboardBuilder()
+    builder.button(text="▶️ Воспроизвести", callback_data=f"playpl:{playlist_id}")
+    builder.button(text="📋 Открыть", callback_data=f"editpl:{playlist_id}")
+    builder.adjust(2)
+    try:
+        await status.delete()
+    except Exception:
+        pass
+    await message.answer(text[:4000], reply_markup=builder.as_markup())
+
+
+@dp.message(F.photo)
+async def photo_hint(message: Message):
+    await message.answer(
+        "Это скриншот плейлиста? Нажмите «📥 Импорт плейлиста» и пришлите его ещё раз — "
+        "я соберу из него плейлист."
+    )
 
 
 @dp.message(StateFilter(NewPlaylist.name), F.text)
@@ -762,10 +1132,17 @@ async def play_playlist(callback: CallbackQuery):
         return
     await callback.answer("Запускаю плейлист...")
     await callback.message.answer(f"▶️ Плейлист: {min(len(tracks), MAX_PLAY_TRACKS)} треков")
-    sent = await send_tracks(callback.message, tracks)
-    missing = min(len(tracks), MAX_PLAY_TRACKS) - sent
-    tail = f" (не найдено в кэше: {missing})" if missing else ""
-    await callback.message.answer(f"✅ Плейлист закончился{tail}.")
+    _, missing = await send_tracks(callback.message, tracks)
+    rest = await deliver_missing(callback.message, callback.from_user.id, missing)
+    if rest:
+        builder = InlineKeyboardBuilder()
+        builder.button(text=f"⬇️ Догрузить ещё ({rest})", callback_data=f"playpl:{playlist_id}")
+        await callback.message.answer(
+            f"✅ Готово. Ещё {rest} треков ещё не скачаны — нажмите, чтобы догрузить следующие.",
+            reply_markup=builder.as_markup(),
+        )
+    else:
+        await callback.message.answer("✅ Плейлист закончился.")
 
 
 @dp.callback_query(F.data.startswith("delpl:"))
@@ -1197,6 +1574,7 @@ async def cleanup_limiters():
 BOT_COMMANDS = [
     BotCommand(command="start", description="Главное меню"),
     BotCommand(command="history", description="Недавно слушали"),
+    BotCommand(command="import", description="Импорт плейлиста (скриншоты, ссылка, текст)"),
     BotCommand(command="cancel", description="Отменить ввод"),
 ]
 
@@ -1212,7 +1590,8 @@ async def setup_bot_profile():
             "🎵 Напишите название песни или исполнителя — пришлю трек.\n"
             "🎤 Запишите голосовое, пока играет музыка, — узнаю песню.\n"
             "🔤 Помните только слова? Найду по строчке из текста.\n"
-            "📋 Плейлисты, ❤️ любимое и рекомендации похожей музыки."
+            "📋 Плейлисты, ❤️ любимое и рекомендации похожей музыки.\n"
+            "📥 Импорт плейлистов из Spotify, VK, Яндекс Музыки и YouTube по скриншотам или ссылке."
         )
     except Exception:
         logger.warning("Не удалось обновить профиль бота", exc_info=True)

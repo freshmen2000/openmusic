@@ -46,6 +46,13 @@
 - `inline_query`: релизы (или YouTube) → кэшированные треки — `InlineQueryResultCachedAudio`, остальные — `InlineQueryResultArticle` с клавиатурой «⏳» (без клавиатуры Telegram не присылает `inline_message_id`).
 - `chosen_inline_result` (`d_<video_id>`): `fetch_track` → аудио в `STORAGE_CHAT_ID` (сообщение удаляется, file_id остаётся) → `editMessageMedia(inline_message_id)`.
 
+### Импорт плейлистов (importer.py, ocr.py)
+- FSM `ImportPlaylist.collect` → `ImportPlaylist.name`; собранные треки — в данных FSM (`items`), счётчик — одно редактируемое сообщение; альбом скриншотов обрабатывается под блокировкой пользователя.
+- Скриншот: `ocr.preprocess` (серый, инверсия тёмной темы, увеличение до 1400 px) → Tesseract `--psm 4` → строки с координатами → `group_rows` (порог промежутков 1D k-means) → `importer.rows_to_items` (`clean_line`: длительности, нумерация, слова интерфейса).
+- Ссылки: `detect_link` → `fetch_youtube_playlist_sync` / `fetch_yandex_sync`; Spotify и VK — подсказка прислать скриншоты.
+- `run_import` → `find_song` (YouTube Music → `pick_best_song` или первый результат с совпадением слов ≥50%, иначе YouTube) → `create_playlist_unique` + `add_tracks_bulk`. Без скачивания.
+- Воспроизведение: `send_tracks` возвращает недостающие → `deliver_missing` (по `LAZY_BATCH`=10 за нажатие).
+
 ### music_api.py
 - Deezer без ключа: `get_similar_artists` (рекомендации), `get_similar_tracks` (кнопка 🔁: `/search/track` → `/artist/{id}/radio`, запасной путь — топ-треки похожих исполнителей), `pick_varied` — не больше 2 треков от исполнителя.
 

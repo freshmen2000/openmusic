@@ -58,3 +58,13 @@ def test_recent_history_unique_and_fresh_first():
 def test_init_db_is_idempotent():
     run(db.init_db())
     run(db.init_db())
+
+
+def test_create_playlist_unique_and_bulk_add():
+    pid1, name1 = run(db.create_playlist_unique(1, "Импорт"))
+    pid2, name2 = run(db.create_playlist_unique(1, "Импорт"))
+    assert (name1, name2) == ("Импорт", "Импорт (2)") and pid1 != pid2
+    tracks = [{"video_id": f"v{i}", "title": "t", "performer": "p", "duration": 1} for i in range(3)]
+    assert run(db.add_tracks_bulk(pid1, 1, tracks + tracks[:1])) == 3   # дубль не добавился
+    assert run(db.add_tracks_bulk(pid1, 2, tracks)) == 0                # чужой плейлист
+    assert len(run(db.get_playlist_tracks(pid1, 1))) == 3

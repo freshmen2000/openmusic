@@ -87,7 +87,7 @@ def _tokens(text: str) -> set[str]:
     return {w for w in cleaned.split() if len(w) > 1}
 
 
-def _overlap(needle: str, haystack: str) -> float:
+def text_overlap(needle: str, haystack: str) -> float:
     """Доля слов needle, найденных в haystack (0..1)."""
     words = _tokens(needle)
     if not words:
@@ -105,10 +105,10 @@ def pick_best_song(songs: list, artist: str, title: str, max_duration: int = 180
         duration = song.get("duration") or 0
         if duration and (duration > max_duration or duration < 45):
             continue
-        title_match = _overlap(title, song.get("title", ""))
+        title_match = text_overlap(title, song.get("title", ""))
         if title_match < 0.6:
             continue
-        artist_match = _overlap(artist, song.get("artist", "")) if artist else 0.5
+        artist_match = text_overlap(artist, song.get("artist", "")) if artist else 0.5
         score = 2 * title_match + 1.5 * artist_match - 0.1 * pos
         if score > best_score:
             best, best_score = song, score

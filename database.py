@@ -196,6 +196,41 @@ async def get_all_user_tracks(user_id: int) -> List[dict]:
             return [dict(row) for row in await cursor.fetchall()]
 
 
+async def create_playlist_unique(user_id: int, name: str) -> tuple[int, str]:
+    """Создаёт плейлист; если имя занято — добавляет « (2)», « (3)»… Возвращает (id, имя)."""
+    base = name.strip()[:50] or "Импорт"
+    async with connect() as db:
+        for n in range(1, 100):
+            candidate = base if n == 1 else f"{base[:45]} ({n})"
+            try:
+                cursor = await db.execute(
+                    "INSERT INTO playlists (user_id, name) VALUES (?, ?)", (user_id, candidate)
+                )
+                await db.commit()
+                return cursor.lastrowid, candidate
+            except aiosqlite.IntegrityError:
+                continue
+    raise ValueError("too many playlists with the same name")
+
+
+async def add_tracks_bulk(playlist_id: int, user_id: int, tracks: List[dict]) -> int:
+    """Добавляет треки ({video_id, title, performer, duration}) пачкой. Возвращает число добавленных."""
+    if not await get_playlist(playlist_id, user_id):
+        return 0
+    async with connect() as db:
+        added = 0
+        for t in tracks:
+            cursor = await db.execute(
+                """INSERT OR IGNORE INTO playlist_tracks
+                   (playlist_id, video_id, title, performer, duration)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (playlist_id, t["video_id"], t.get("title"), t.get("performer"), t.get("duration") or 0),
+            )
+            added += cursor.rowcount > 0
+        await db.commit()
+        return added
+
+
 async def get_or_create_playlist(user_id: int, name: str) -> int:
     """id плейлиста с таким именем; создаёт, если его нет (для «❤️ Любимое»)."""
     async with connect() as db:
