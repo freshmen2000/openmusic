@@ -25,6 +25,7 @@ UI_WORDS = {
     "еще", "всё", "все", "мин", "ч", "часа", "часов", "минут", "минуты", "назад", "вчера",
     "сегодня", "прослушиваний", "слушателей", "текст", "сортировка", "изменить",
     "мои", "мой", "мои треки", "liked", "your", "my", "вы", "вам",
+    "недавно", "прослушанные", "прослушанное", "recently", "recent", "played", "history", "история",
 }
 
 SEPARATORS = (" — ", " – ", " - ", " −", " | ", " • ", " · ", "—", "–")
@@ -34,6 +35,7 @@ _DURATION = re.compile(r"\b\d{1,2}[:\-.·]\d{2}(?::\d{2})?\b")
 _NUMBERING = re.compile(r"^\s*(?:#?\d{1,3}[.)\]:]?|[-*•·▶►]+)\s+")
 _NOISE_CHARS = re.compile(r"[♥❤️♡🅴⋮…⋯›‹»«“”\"_=~<>]+")
 _LETTERS = re.compile(r"[A-Za-zА-Яа-яЁё]")
+_WORD3 = re.compile(r"[A-Za-zА-Яа-яЁё]{3,}")
 
 
 def clean_line(text: str) -> str | None:
@@ -46,7 +48,12 @@ def clean_line(text: str) -> str | None:
     # одиночная «E» (explicit) и обрывки иконок по краям
     line = re.sub(r"(^|\s)[EЕ](\s|$)", " ", line)
     line = re.sub(r"\s+", " ", line).strip(" .,;:-|•·")
-    if len(_LETTERS.findall(line)) < 2:
+    # Мусор со строки состояния и панели навигации телефона («® --- Да (5) е», «Oo Q BW &»):
+    # нужно хотя бы одно слово от 3 букв и буквы — минимум половина символов
+    if not _WORD3.search(line):
+        return None
+    visible = line.replace(" ", "")
+    if len(_LETTERS.findall(line)) < 0.5 * len(visible):
         return None
     words = re.findall(r"[\wЁё']+", line.lower())
     if words and all(w in UI_WORDS or w.isdigit() for w in words):

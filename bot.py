@@ -84,7 +84,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 MAX_WORKERS = int(os.getenv("MAX_WORKERS", "2"))
 MAX_FILE_SIZE = 50 * 1024 * 1024  # лимит Telegram Bot API
 MAX_PLAY_TRACKS = 50  # сколько треков максимум отправлять за раз в «Воспроизвести»
-VERSION = "1.6.1"
+VERSION = "1.6.2"
 
 # Таймауты, чтобы бот не молчал, если YouTube завис
 SEARCH_TIMEOUT = 25      # поиск на YouTube / YouTube Music, сек
