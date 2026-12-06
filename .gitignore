@@ -1,0 +1,18 @@
+# Секреты и данные — только на сервере
+.env
+data/*
+!data/.gitkeep
+downloads/
+*.db
+*.db-*
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+venv/
+.venv/
+
+# IDE
+.idea/
+.vscode/

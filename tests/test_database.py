@@ -1,0 +1,60 @@
+import asyncio
+
+import pytest
+
+import database as db
+
+
+@pytest.fixture(autouse=True)
+def temp_db(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "test.db"))
+    asyncio.run(db.init_db())
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def test_playlist_ownership_is_enforced():
+    run(db.create_playlist(1, "mine"))
+    pid = run(db.get_user_playlists(1))[0]["id"]
+    assert run(db.add_track_to_playlist(pid, 1, "v1", "t", "p", 10)) == "added"
+    assert run(db.add_track_to_playlist(pid, 1, "v1", "t", "p", 10)) == "exists"
+    assert run(db.add_track_to_playlist(pid, 2, "v2", "t", "p", 10)) == "forbidden"
+    assert run(db.get_playlist_tracks(pid, 2)) == []
+    assert run(db.remove_track_from_playlist(pid, 2, "v1")) is False
+
+
+def test_delete_playlist_cascades():
+    run(db.create_playlist(1, "pl"))
+    pid = run(db.get_user_playlists(1))[0]["id"]
+    run(db.add_track_to_playlist(pid, 1, "v1", "t", "p", 10))
+    assert run(db.delete_playlist(pid, 1))
+
+    async def count():
+        async with db.connect() as conn:
+            async with conn.execute("SELECT COUNT(*) FROM playlist_tracks") as c:
+                return (await c.fetchone())[0]
+
+    assert run(count()) == 0
+
+
+def test_favorites_playlist_created_once():
+    a = run(db.get_or_create_playlist(1, "❤️ Любимое"))
+    b = run(db.get_or_create_playlist(1, "❤️ Любимое"))
+    assert a == b
+    run(db.add_track_to_playlist(a, 1, "v1", "t", "p", 1))
+    assert run(db.is_track_in_playlist(a, "v1"))
+    assert not run(db.is_track_in_playlist(a, "v2"))
+
+
+def test_recent_history_unique_and_fresh_first():
+    for vid, title in [("a", "A1"), ("b", "B"), ("a", "A2"), ("c", "C")]:
+        run(db.add_to_history(1, vid, title, "P"))
+    items = run(db.get_recent_history(1))
+    assert [(i["video_id"], i["title"]) for i in items] == [("c", "C"), ("a", "A2"), ("b", "B")]
+
+
+def test_init_db_is_idempotent():
+    run(db.init_db())
+    run(db.init_db())
