@@ -78,3 +78,27 @@ def test_pick_best_song_ignores_punctuation_and_case():
 def test_pick_best_song_respects_duration():
     songs = [{"id": "long", "title": "Mix", "artist": "DJ", "duration": 4000}]
     assert pick_best_song(songs, "DJ", "Mix", max_duration=1800) is None
+
+
+# --- playback_plan: порядок воспроизведения ---
+from tracks import playback_plan  # noqa: E402
+
+
+def test_playback_plan_keeps_order_and_groups_cached():
+    plan = playback_plan(["a", "b", "x", "c", "y", "z", "d"], cached={"a", "b", "c", "d"})
+    assert plan == [
+        ("album", ["a", "b"]), ("download", ["x"]), ("album", ["c"]),
+        ("download", ["y"]), ("download", ["z"]), ("album", ["d"]),
+    ]
+    flat = [v for _, vids in plan for v in vids]
+    assert flat == ["a", "b", "x", "c", "y", "z", "d"]
+
+
+def test_playback_plan_splits_albums_by_size():
+    ids = [f"v{i}" for i in range(23)]
+    plan = playback_plan(ids, cached=set(ids), album_size=10)
+    assert [len(v) for _, v in plan] == [10, 10, 3]
+
+
+def test_playback_plan_nothing_cached():
+    assert playback_plan(["a", "b"], cached=set()) == [("download", ["a"]), ("download", ["b"])]

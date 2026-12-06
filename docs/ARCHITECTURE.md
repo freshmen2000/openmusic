@@ -51,7 +51,7 @@
 - Скриншот: `ocr.preprocess` (серый, инверсия тёмной темы, увеличение до 1400 px) → Tesseract `--psm 4` → строки с координатами → `group_rows` (порог промежутков 1D k-means) → `importer.rows_to_items` (`clean_line`: длительности, нумерация, слова интерфейса).
 - Ссылки: `detect_link` → `fetch_youtube_playlist_sync` / `fetch_yandex_sync`; Spotify и VK — подсказка прислать скриншоты.
 - `run_import` → `find_song` (YouTube Music → `pick_best_song` или первый результат с совпадением слов ≥50%, иначе YouTube) → `create_playlist_unique` + `add_tracks_bulk`. Без скачивания.
-- Воспроизведение: `send_tracks` возвращает недостающие → `deliver_missing` (по `LAZY_BATCH`=10 за нажатие).
+- Воспроизведение: `start_playback` → фоновая задача `_playback` на пользователя (`_playbacks`, ⏹ — `task.cancel()`): `playback_plan` → альбомы из кэша и `fetch_track` для недостающих строго по порядку, по `MAX_PLAY_TRACKS`=50, «Следующие» — `playpl:<id>:<offset>`.
 
 ### music_api.py
 - Deezer без ключа: `get_similar_artists` (рекомендации), `get_similar_tracks` (кнопка 🔁: `/search/track` → `/artist/{id}/radio`, запасной путь — топ-треки похожих исполнителей), `pick_varied` — не больше 2 треков от исполнителя.

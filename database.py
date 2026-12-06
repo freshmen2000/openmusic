@@ -231,6 +231,20 @@ async def add_tracks_bulk(playlist_id: int, user_id: int, tracks: List[dict]) ->
         return added
 
 
+async def rename_playlist(playlist_id: int, user_id: int, name: str) -> str:
+    """'ok', 'exists' (имя занято) или 'forbidden' (чужой / нет такого)."""
+    async with connect() as db:
+        try:
+            cursor = await db.execute(
+                "UPDATE playlists SET name = ? WHERE id = ? AND user_id = ?",
+                (name, playlist_id, user_id),
+            )
+            await db.commit()
+        except aiosqlite.IntegrityError:
+            return "exists"
+        return "ok" if cursor.rowcount > 0 else "forbidden"
+
+
 async def get_or_create_playlist(user_id: int, name: str) -> int:
     """id плейлиста с таким именем; создаёт, если его нет (для «❤️ Любимое»)."""
     async with connect() as db:

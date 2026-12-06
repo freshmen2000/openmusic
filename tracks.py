@@ -113,3 +113,28 @@ def pick_best_song(songs: list, artist: str, title: str, max_duration: int = 180
         if score > best_score:
             best, best_score = song, score
     return best
+
+
+def playback_plan(video_ids: list[str], cached: set[str], album_size: int = 10) -> list[tuple[str, list[str]]]:
+    """План отправки плейлиста строго по порядку.
+
+    Подряд идущие треки из кэша — альбомом (до album_size, отправляются мгновенно),
+    трек без кэша — отдельным шагом «download» на своём месте. Плеер Telegram играет
+    аудио из чата по очереди, поэтому порядок сообщений = порядок воспроизведения.
+    """
+    plan: list[tuple[str, list[str]]] = []
+    album: list[str] = []
+    for vid in video_ids:
+        if vid in cached:
+            album.append(vid)
+            if len(album) == album_size:
+                plan.append(("album", album))
+                album = []
+        else:
+            if album:
+                plan.append(("album", album))
+                album = []
+            plan.append(("download", [vid]))
+    if album:
+        plan.append(("album", album))
+    return plan

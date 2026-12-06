@@ -4,7 +4,6 @@ import os
 import random
 import tempfile
 from collections import defaultdict
-from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -52,6 +51,7 @@ from database import (
     is_track_in_playlist,
     log_activity,
     remove_track_from_playlist,
+    rename_playlist,
     save_cache,
 )
 from downloader import MAX_DURATION, Downloader, TooLongError
@@ -71,6 +71,7 @@ from tracks import (
     fmt_duration,
     pick_best,
     pick_best_song,
+    playback_plan,
     text_overlap,
 )
 from ytmusic import search_songs_sync
@@ -83,7 +84,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 MAX_WORKERS = int(os.getenv("MAX_WORKERS", "2"))
 MAX_FILE_SIZE = 50 * 1024 * 1024  # лимит Telegram Bot API
 MAX_PLAY_TRACKS = 50  # сколько треков максимум отправлять за раз в «Воспроизвести»
-VERSION = "1.6"
+VERSION = "1.6.1"
 
 # Таймауты, чтобы бот не молчал, если YouTube завис
 SEARCH_TIMEOUT = 25      # поиск на YouTube / YouTube Music, сек
@@ -184,6 +185,10 @@ class NewPlaylist(StatesGroup):
 
 class LyricsSearch(StatesGroup):
     text = State()
+
+
+class RenamePlaylist(StatesGroup):
+    name = State()
 
 
 class ImportPlaylist(StatesGroup):
@@ -302,89 +307,130 @@ def track_keyboard(video_id: str) -> InlineKeyboardMarkup:
 
 
 def playlists_keyboard(playlists: list) -> InlineKeyboardMarkup:
+    """▶️ название — сразу играет с первого трека; ⚙️ — управление плейлистом."""
     builder = InlineKeyboardBuilder()
     for pl in playlists:
-        builder.button(text=f"📝 {pl['name']}", callback_data=f"editpl:{pl['id']}")
-        builder.button(text="🗑", callback_data=f"delpl:{pl['id']}")
-    builder.adjust(2)
+        builder.button(text=f"▶️ {pl['name']}"[:60], callback_data=f"playpl:{pl['id']}:0")
+        builder.button(text="⚙️", callback_data=f"editpl:{pl['id']}")
+    builder.adjust(*([2] * len(playlists)))
     return builder.as_markup()
 
 
-async def send_tracks(message: Message, tracks: list) -> tuple[int, list]:
-    """Отправляет треки из кэша альбомами по 10 (меньше сообщений, нет FloodWait).
+PLAYLISTS_TITLE = "Ваши плейлисты. Нажмите на название — сразу начну играть с первого трека; ⚙️ — управление."
 
-    Возвращает (сколько отправлено, треки, которых нет в кэше — их надо догрузить).
+
+_playbacks: dict[int, asyncio.Task] = {}   # user_id -> текущее воспроизведение
+
+
+def stop_keyboard() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="⏹ Остановить", callback_data="stop")
+    return builder.as_markup()
+
+
+async def _send_album(message: Message, rows: list[dict]):
+    """Треки из кэша: один — с кнопками, несколько — альбомом (до 10)."""
+    if len(rows) == 1:
+        send = lambda: send_cached_audio(message, rows[0])  # noqa: E731
+    else:
+        media = [InputMediaAudio(media=r["file_id"]) for r in rows]
+        send = lambda: message.answer_media_group(media=media)  # noqa: E731
+    try:
+        await send()
+    except TelegramRetryAfter as e:
+        await asyncio.sleep(e.retry_after + 1)
+        await send()
+    await asyncio.sleep(1)
+
+
+def start_playback(message: Message, user_id: int, tracks: list, title: str,
+                   offset: int = 0, next_data: str | None = None):
+    """Запускает воспроизведение (предыдущее у этого пользователя останавливается).
+
+    next_data — callback_data кнопки «Следующие N» с плейсхолдером {offset}.
     """
-    cached, missing = [], []
-    for t in tracks[:MAX_PLAY_TRACKS]:
-        c = await get_cached(t["video_id"])
-        if c and c.get("file_id"):
-            cached.append(c)
-        else:
-            missing.append(t)
-
-    for i in range(0, len(cached), 10):
-        chunk = cached[i : i + 10]
-        if len(chunk) == 1:
-            c = chunk[0]
-            send = lambda: message.answer_audio(  # noqa: E731
-                audio=c["file_id"], title=c["title"],
-                performer=c["performer"], duration=c["duration"],
-            )
-        else:
-            media = [InputMediaAudio(media=c["file_id"]) for c in chunk]
-            send = lambda: message.answer_media_group(media=media)  # noqa: E731
-        try:
-            await send()
-        except TelegramRetryAfter as e:
-            await asyncio.sleep(e.retry_after + 1)
-            await send()
-        except Exception:
-            logger.exception("send_tracks failed")
-        await asyncio.sleep(1)
-    return len(cached), missing
+    old = _playbacks.pop(user_id, None)
+    if old and not old.done():
+        old.cancel()
+    _playbacks[user_id] = asyncio.create_task(
+        _playback(message, user_id, tracks, title, offset, next_data), name=f"playback-{user_id}"
+    )
 
 
-LAZY_BATCH = 10            # сколько недостающих треков догружать за одно нажатие
-_lazy_busy: set[int] = set()
+async def _playback(message: Message, user_id: int, tracks: list, title: str,
+                    offset: int, next_data: str | None):
+    """Отправляет треки строго по порядку: плеер Telegram играет аудио из чата друг за другом.
 
-
-async def deliver_missing(message: Message, user_id: int, missing: list) -> int:
-    """Догружает треки, которых ещё нет в кэше (например, после импорта). Возвращает остаток."""
-    if not missing:
-        return 0
-    if user_id in _lazy_busy:
-        await message.answer("⏳ Уже догружаю треки, подождите.")
-        return len(missing)
-    _lazy_busy.add(user_id)
-    batch, rest = missing[:LAZY_BATCH], len(missing) - LAZY_BATCH
-    status = await message.answer(f"⬇️ Догружаю треки, которых ещё нет у бота: 0 из {len(batch)}…")
+    Треки из кэша уходят сразу (альбомами), недостающие скачиваются на своём месте —
+    пока играют первые треки, следующие догружаются.
+    """
+    chunk = tracks[offset: offset + MAX_PLAY_TRACKS]
+    total = len(tracks)
+    span = f"треки {offset + 1}–{offset + len(chunk)} из {total}" if total > len(chunk) else f"{total} треков"
+    head = f"▶️ {title}: {span}, по порядку."
+    header = await message.answer(head, reply_markup=stop_keyboard())
     failed = 0
     try:
-        for i, t in enumerate(batch, 1):
-            vid = t["video_id"]
-            if t.get("title") and t.get("performer") not in (None, "", "Unknown") and vid not in known_meta:
-                known_meta[vid] = (t["title"][:64], t["performer"][:64])
+        ids = [t["video_id"] for t in chunk]
+        meta = {t["video_id"]: t for t in chunk}
+        rows = {}
+        for vid in ids:
+            row = await get_cached(vid)
+            if row:
+                rows[vid] = row
+        plan = playback_plan(ids, set(rows))
+        to_download = sum(1 for kind, _ in plan if kind == "download")
+        downloaded = 0
+        for kind, vids in plan:
+            if kind == "album":
+                await _send_album(message, [rows[v] for v in vids])
+                continue
+            vid = vids[0]
+            t = meta[vid]
+            downloaded += 1
+            if t.get("title") and t.get("performer") not in (None, "", "Unknown"):
+                known_meta.setdefault(vid, (t["title"][:64], t["performer"][:64]))
             try:
-                cached, sent = await fetch_track(vid, message.chat.id, track_keyboard(vid))
-                if sent is None:
-                    await send_cached_audio(message, cached)
-            except Exception as e:
-                failed += 1
-                logger.warning("lazy download failed for %s: %s", vid, e)
-            try:
-                await status.edit_text(f"⬇️ Догружаю треки, которых ещё нет у бота: {i} из {len(batch)}…")
+                await header.edit_text(
+                    f"{head}\n⬇️ Загружаю недостающие: {downloaded} из {to_download}…",
+                    reply_markup=stop_keyboard(),
+                )
             except Exception:
                 pass
-    finally:
-        _lazy_busy.discard(user_id)
+            try:
+                row, sent = await fetch_track(vid, message.chat.id, track_keyboard(vid))
+                if sent is None:
+                    await send_cached_audio(message, row)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                failed += 1
+                logger.warning("playback download failed for %s: %s", vid, e)
+
         try:
-            await status.delete()
+            await header.edit_text(head)
         except Exception:
             pass
-    if failed:
-        await message.answer(f"⚠️ Не удалось загрузить треков: {failed}.")
-    return max(0, rest)
+        text = f"✅ {title}: всё отправлено, слушайте по порядку."
+        if failed:
+            text += f"\n⚠️ Не удалось загрузить треков: {failed}."
+        builder = InlineKeyboardBuilder()
+        next_offset = offset + len(chunk)
+        if next_data and next_offset < total:
+            builder.button(
+                text=f"▶️ Следующие {min(MAX_PLAY_TRACKS, total - next_offset)}",
+                callback_data=next_data.format(offset=next_offset),
+            )
+        await message.answer(text, reply_markup=builder.as_markup() if next_data and next_offset < total else None)
+    except asyncio.CancelledError:
+        try:
+            await header.edit_text(f"⏹ {title}: воспроизведение остановлено.")
+        except Exception:
+            pass
+        raise
+    finally:
+        if _playbacks.get(user_id) is asyncio.current_task():
+            _playbacks.pop(user_id, None)
 
 
 async def handle_search(message: Message, user_id: int, query: str, source: str = "ytm"):
@@ -502,7 +548,7 @@ async def btn_playlists(message: Message, state: FSMContext):
     if not playlists:
         await message.answer("У вас пока нет плейлистов.\nНажмите «➕ Новый плейлист».")
         return
-    await message.answer("Ваши плейлисты:", reply_markup=playlists_keyboard(playlists))
+    await message.answer(PLAYLISTS_TITLE, reply_markup=playlists_keyboard(playlists))
 
 
 @dp.message(F.text == BTN_NEW)
@@ -555,11 +601,7 @@ async def btn_shuffle_all(message: Message, state: FSMContext):
         await message.answer("В ваших плейлистах нет треков.")
         return
     random.shuffle(tracks)
-    await message.answer(f"🔀 Перемешиваю {min(len(tracks), MAX_PLAY_TRACKS)} треков...")
-    _, missing = await send_tracks(message, tracks)
-    rest = await deliver_missing(message, user_id, missing)
-    tail = f" Ещё {rest} треков догружу при следующем нажатии." if rest else ""
-    await message.answer(f"✅ Готово.{tail}")
+    start_playback(message, user_id, tracks, "🔀 Все треки вперемешку")
 
 
 @dp.message(F.text == BTN_LYRICS)
@@ -836,15 +878,16 @@ async def import_done(callback: CallbackQuery, state: FSMContext):
     if not data.get("items"):
         await callback.answer("Пока ничего не собрано — пришлите скриншоты, ссылку или список.", show_alert=True)
         return
-    suggested = (data.get("suggested") or f"Импорт {datetime.now():%d.%m}")[:50]
-    await state.update_data(suggested=suggested)
     await state.set_state(ImportPlaylist.name)
     await callback.answer()
+    suggested = (data.get("suggested") or "")[:50]
     builder = InlineKeyboardBuilder()
-    builder.button(text=f"Оставить «{suggested}»"[:60], callback_data="imp:name")
+    if suggested:   # название пришло из ссылки (плейлист YouTube / Яндекса) — можно оставить
+        builder.button(text=f"Оставить «{suggested}»"[:60], callback_data="imp:name")
     await callback.message.answer(
-        f"Собрано треков: {len(data['items'])}. Как назвать плейлист? Напишите название или нажмите кнопку.",
-        reply_markup=builder.as_markup(),
+        f"Собрано треков: {len(data['items'])}.\n✏️ Как назвать плейлист? Напишите название "
+        "(до 50 символов) — под ним он будет в «📋 Плейлисты».",
+        reply_markup=builder.as_markup() if suggested else None,
     )
 
 
@@ -855,7 +898,10 @@ async def import_default_name(callback: CallbackQuery, state: FSMContext):
         return
     await callback.answer()
     data = await state.get_data()
-    await run_import(callback.message, callback.from_user.id, state, data.get("suggested") or "Импорт")
+    if not data.get("suggested"):
+        await callback.message.answer("Напишите название плейлиста:")
+        return
+    await run_import(callback.message, callback.from_user.id, state, data["suggested"])
 
 
 @dp.message(StateFilter(ImportPlaylist.name), F.text)
@@ -950,10 +996,10 @@ async def run_import(message: Message, user_id: int, state: FSMContext, name: st
         shown = "\n".join(f"• {q}" for q in missed[:15])
         more = f"\n…и ещё {len(missed) - 15}" if len(missed) > 15 else ""
         text += f"\n\nНе нашлись ({len(missed)}):\n{shown}{more}"
-    text += "\n\nТреки скачаются при первом воспроизведении."
+    text += "\n\nНажмите «▶️ Играть» — треки пойдут по порядку, недостающие скачаются по ходу."
     builder = InlineKeyboardBuilder()
-    builder.button(text="▶️ Воспроизвести", callback_data=f"playpl:{playlist_id}")
-    builder.button(text="📋 Открыть", callback_data=f"editpl:{playlist_id}")
+    builder.button(text="▶️ Играть", callback_data=f"playpl:{playlist_id}:0")
+    builder.button(text="⚙️ Управление", callback_data=f"editpl:{playlist_id}")
     builder.adjust(2)
     try:
         await status.delete()
@@ -968,6 +1014,24 @@ async def photo_hint(message: Message):
         "Это скриншот плейлиста? Нажмите «📥 Импорт плейлиста» и пришлите его ещё раз — "
         "я соберу из него плейлист."
     )
+
+
+@dp.message(StateFilter(RenamePlaylist.name), F.text)
+async def rename_entered(message: Message, state: FSMContext):
+    name = message.text.strip()
+    if not name or name.startswith("/") or len(name) > 50:
+        await message.answer("Название — до 50 символов. Ещё раз или /cancel:")
+        return
+    data = await state.get_data()
+    result = await rename_playlist(data.get("playlist_id", 0), message.from_user.id, name)
+    if result == "exists":
+        await message.answer("Плейлист с таким названием уже есть. Другое название:")
+        return
+    await state.clear()
+    if result == "ok":
+        await message.answer(f"✏️ Готово: «{name}».", reply_markup=get_main_keyboard())
+    else:
+        await message.answer("Плейлист не найден.", reply_markup=get_main_keyboard())
 
 
 @dp.message(StateFilter(NewPlaylist.name), F.text)
@@ -1072,6 +1136,7 @@ async def found_alternatives(callback: CallbackQuery):
 
 
 async def show_playlist(callback: CallbackQuery, playlist_id: int):
+    """⚙️ Управление: играть, перемешать, переименовать, удалить, убрать треки."""
     user_id = callback.from_user.id
     pl = await get_playlist(playlist_id, user_id)
     if not pl:
@@ -1080,19 +1145,27 @@ async def show_playlist(callback: CallbackQuery, playlist_id: int):
     tracks = await get_playlist_tracks(playlist_id, user_id)
 
     builder = InlineKeyboardBuilder()
+    rows = []
     if tracks:
-        text = f"«{pl['name']}» — нажмите на трек, чтобы удалить:\n\n"
+        builder.button(text="▶️ Играть", callback_data=f"playpl:{playlist_id}:0")
+        builder.button(text="🔀 Вперемешку", callback_data=f"shufpl:{playlist_id}")
+        rows.append(2)
+    builder.button(text="✏️ Переименовать", callback_data=f"renpl:{playlist_id}")
+    builder.button(text="🗑 Удалить", callback_data=f"delpl:{playlist_id}")
+    rows.append(2)
+    if tracks:
+        text = f"⚙️ «{pl['name']}», {len(tracks)} треков. Нажмите ❌ у трека, чтобы убрать его:\n\n"
         for i, t in enumerate(tracks[:40], 1):
             text += f"{i}. {t['performer']} — {t['title']}\n"
-            builder.button(
-                text=f"❌ {i}. {t['title'][:30]}",
-                callback_data=f"rmtrack:{playlist_id}:{t['video_id']}",
-            )
-        builder.button(text="▶️ Воспроизвести всё", callback_data=f"playpl:{playlist_id}")
+            builder.button(text=f"❌ {i}. {t['title'][:30]}", callback_data=f"rmtrack:{playlist_id}:{t['video_id']}")
+            rows.append(1)
+        if len(tracks) > 40:
+            text += f"…и ещё {len(tracks) - 40}\n"
     else:
-        text = f"Плейлист «{pl['name']}» пуст."
+        text = f"⚙️ Плейлист «{pl['name']}» пуст."
     builder.button(text="◀️ Назад к списку", callback_data="back_to_playlists")
-    builder.adjust(1)
+    rows.append(1)
+    builder.adjust(*rows)
 
     await callback.message.edit_text(text[:4000], reply_markup=builder.as_markup())
     await callback.answer()
@@ -1119,40 +1192,87 @@ async def back_to_playlists(callback: CallbackQuery):
     if not playlists:
         await callback.message.edit_text("У вас нет плейлистов.")
     else:
-        await callback.message.edit_text("Ваши плейлисты:", reply_markup=playlists_keyboard(playlists))
+        await callback.message.edit_text(PLAYLISTS_TITLE, reply_markup=playlists_keyboard(playlists))
     await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("playpl:"))
 async def play_playlist(callback: CallbackQuery):
-    playlist_id = int(callback.data.split(":")[1])
-    tracks = await get_playlist_tracks(playlist_id, callback.from_user.id)
+    """playpl:<id>[:<offset>] — играть плейлист с начала (или со смещения) по порядку."""
+    parts = callback.data.split(":")
+    playlist_id = int(parts[1])
+    offset = int(parts[2]) if len(parts) > 2 else 0
+    user_id = callback.from_user.id
+    pl = await get_playlist(playlist_id, user_id)
+    tracks = await get_playlist_tracks(playlist_id, user_id) if pl else []
     if not tracks:
-        await callback.answer("Плейлист пуст или не найден.")
+        await callback.answer("Плейлист пуст или не найден.", show_alert=True)
         return
-    await callback.answer("Запускаю плейлист...")
-    await callback.message.answer(f"▶️ Плейлист: {min(len(tracks), MAX_PLAY_TRACKS)} треков")
-    _, missing = await send_tracks(callback.message, tracks)
-    rest = await deliver_missing(callback.message, callback.from_user.id, missing)
-    if rest:
-        builder = InlineKeyboardBuilder()
-        builder.button(text=f"⬇️ Догрузить ещё ({rest})", callback_data=f"playpl:{playlist_id}")
-        await callback.message.answer(
-            f"✅ Готово. Ещё {rest} треков ещё не скачаны — нажмите, чтобы догрузить следующие.",
-            reply_markup=builder.as_markup(),
-        )
+    await callback.answer("▶️ Играю")
+    await log_activity(user_id)
+    start_playback(callback.message, user_id, tracks, f"«{pl['name']}»", offset,
+                   next_data=f"playpl:{playlist_id}:{{offset}}")
+
+
+@dp.callback_query(F.data.startswith("shufpl:"))
+async def shuffle_playlist(callback: CallbackQuery):
+    playlist_id = int(callback.data.split(":")[1])
+    user_id = callback.from_user.id
+    pl = await get_playlist(playlist_id, user_id)
+    tracks = await get_playlist_tracks(playlist_id, user_id) if pl else []
+    if not tracks:
+        await callback.answer("Плейлист пуст или не найден.", show_alert=True)
+        return
+    await callback.answer("🔀 Перемешиваю")
+    random.shuffle(tracks)
+    start_playback(callback.message, user_id, tracks, f"🔀 «{pl['name']}» вперемешку")
+
+
+@dp.callback_query(F.data == "stop")
+async def stop_playback(callback: CallbackQuery):
+    task = _playbacks.pop(callback.from_user.id, None)
+    if task and not task.done():
+        task.cancel()
+        await callback.answer("⏹ Остановлено")
     else:
-        await callback.message.answer("✅ Плейлист закончился.")
+        await callback.answer("Сейчас ничего не играет.")
 
 
 @dp.callback_query(F.data.startswith("delpl:"))
+async def delete_pl_confirm(callback: CallbackQuery):
+    playlist_id = int(callback.data.split(":")[1])
+    pl = await get_playlist(playlist_id, callback.from_user.id)
+    if not pl:
+        await callback.answer("Плейлист не найден.", show_alert=True)
+        return
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🗑 Да, удалить", callback_data=f"delok:{playlist_id}")
+    builder.button(text="Отмена", callback_data=f"editpl:{playlist_id}")
+    builder.adjust(2)
+    await callback.message.edit_text(f"Удалить плейлист «{pl['name']}»?", reply_markup=builder.as_markup())
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("delok:"))
 async def delete_pl(callback: CallbackQuery):
     playlist_id = int(callback.data.split(":")[1])
     if await delete_playlist(playlist_id, callback.from_user.id):
-        await callback.message.edit_text("Плейлист удалён.")
-        await callback.answer()
+        await back_to_playlists(callback)   # он же отвечает на callback
     else:
         await callback.answer("Не удалось удалить.", show_alert=True)
+
+
+@dp.callback_query(F.data.startswith("renpl:"))
+async def rename_start(callback: CallbackQuery, state: FSMContext):
+    playlist_id = int(callback.data.split(":")[1])
+    pl = await get_playlist(playlist_id, callback.from_user.id)
+    if not pl:
+        await callback.answer("Плейлист не найден.", show_alert=True)
+        return
+    await state.set_state(RenamePlaylist.name)
+    await state.update_data(playlist_id=playlist_id)
+    await callback.answer()
+    await callback.message.answer(f"Новое название для «{pl['name']}» (до 50 символов, или /cancel):")
 
 
 @dp.callback_query(F.data.startswith("addto:"))

@@ -68,3 +68,13 @@ def test_create_playlist_unique_and_bulk_add():
     assert run(db.add_tracks_bulk(pid1, 1, tracks + tracks[:1])) == 3   # дубль не добавился
     assert run(db.add_tracks_bulk(pid1, 2, tracks)) == 0                # чужой плейлист
     assert len(run(db.get_playlist_tracks(pid1, 1))) == 3
+
+
+def test_rename_playlist():
+    run(db.create_playlist(1, "old"))
+    run(db.create_playlist(1, "taken"))
+    pid = next(p["id"] for p in run(db.get_user_playlists(1)) if p["name"] == "old")
+    assert run(db.rename_playlist(pid, 1, "taken")) == "exists"
+    assert run(db.rename_playlist(pid, 2, "new")) == "forbidden"
+    assert run(db.rename_playlist(pid, 1, "new")) == "ok"
+    assert {p["name"] for p in run(db.get_user_playlists(1))} == {"new", "taken"}

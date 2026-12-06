@@ -47,6 +47,8 @@ def test_keyboards_callback_data_fit_limit(bot_module):
     markups = [
         bot_module.build_keyboard(results, 1, "ytm"),
         bot_module.track_keyboard("A" * 11),
+        bot_module.playlists_keyboard([{"id": 10**9, "name": "Очень длинное название плейлиста " * 3}] * 5),
+        bot_module.stop_keyboard(),
     ]
     for markup in markups:
         for row in markup.inline_keyboard:
