@@ -67,7 +67,7 @@ from database import (
     rename_playlist,
     save_cache,
 )
-from downloader import MAX_DURATION, Downloader, TooLongError
+from downloader import MAX_DURATION, Downloader, QueueFullError, TooLongError, UserQueueLimitError
 from ops import AdminAlertHandler, NetworkNoiseFilter, RateLimiter
 from importer import (
     MAX_IMPORT_TRACKS,
@@ -97,7 +97,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 MAX_WORKERS = int(os.getenv("MAX_WORKERS", "2"))
 MAX_FILE_SIZE = 50 * 1024 * 1024  # лимит Telegram Bot API
 MAX_PLAY_TRACKS = 50  # сколько треков максимум отправлять за раз в «Воспроизвести»
-VERSION = "1.9"
+VERSION = "1.9.1"
 
 # Таймауты, чтобы бот не молчал, если YouTube завис
 SEARCH_TIMEOUT = 25      # поиск на YouTube / YouTube Music, сек
@@ -156,7 +156,11 @@ class RetrySession(AiohttpSession):
 
 bot = Bot(token=BOT_TOKEN, session=RetrySession())
 dp = Dispatcher()
-downloader = Downloader(max_workers=MAX_WORKERS)
+downloader = Downloader(
+    max_workers=MAX_WORKERS,
+    max_queue=int(os.getenv("MAX_QUEUE", "40")),                 # больше — «сейчас много запросов»
+    max_per_user=int(os.getenv("MAX_QUEUE_PER_USER", "3")),      # чтобы один не занял всю очередь
+)
 
 # Ошибки уровня ERROR уходят админам в Telegram
 alert_handler = AdminAlertHandler(throttle=600, max_per_hour=20)
@@ -368,6 +372,8 @@ METRICS = {
     "downloads": 0,          # скачано с YouTube
     "download_failed": 0,
     "cache_hits": 0,         # отдано из кэша без скачивания
+    "queue_rejected": 0,     # отказ: очередь переполнена
+    "max_queue_seen": 0,     # самая длинная очередь с запуска
     "download_seconds": deque(maxlen=200),
 }
 
@@ -451,8 +457,24 @@ async def _playback(message: Message, user_id: int, tracks: list, title: str,
                 )
             except Exception:
                 pass
+            async def on_wait(position: int, seconds: float):
+                await header.edit_text(
+                    f"{head}\n⏳ Загружаю {downloaded} из {to_download}: в очереди {position}-й, "
+                    f"ожидание {fmt_wait(seconds)}…",
+                    reply_markup=stop_keyboard(),
+                )
+
             try:
-                row, sent = await fetch_track(vid, message.chat.id, track_keyboard(vid))
+                for attempt in range(8):   # очередь переполнена — подождать и повторить (до ~2 мин)
+                    try:
+                        # user_id=None: плейлист качает по одному треку, лимит «3 в очереди» не нужен
+                        row, sent = await fetch_track(vid, message.chat.id, track_keyboard(vid),
+                                                      user_id=None, on_wait=on_wait)
+                        break
+                    except QueueFullError:
+                        if attempt == 7:
+                            raise
+                        await asyncio.sleep(15)
                 if sent is None:
                     await send_cached_audio(message, row)
             except asyncio.CancelledError:
@@ -740,7 +762,9 @@ async def cmd_stats(message: Message):
         f"<b>Нагрузка</b> за {uptime_h:.1f} ч работы:",
         f"Скачано: {METRICS['downloads']} (ошибок {METRICS['download_failed']}), "
         f"из кэша: {METRICS['cache_hits']} ({hit_rate:.0f}%)",
-        f"Среднее скачивание: {avg:.1f} с · очередь сейчас: {downloader.pending}",
+        f"Среднее скачивание: {avg:.1f} с · очередь сейчас: {downloader.pending} "
+        f"(макс. {METRICS['max_queue_seen']}) · отказов из-за очереди: {METRICS['queue_rejected']}",
+        f"Пропускная способность: ~{int(3600 / max(downloader.avg_duration, 1) * MAX_WORKERS)} новых треков в час",
     ]
     await message.answer("\n".join(lines), parse_mode="HTML")
 
@@ -1727,13 +1751,23 @@ async def make_cover(thumb_path: str | None) -> str | None:
     return cover
 
 
-async def fetch_track(video_id: str, chat_id: int, reply_markup=None) -> tuple[dict, Message | None]:
+def fmt_wait(seconds: float) -> str:
+    if seconds < 60:
+        return "меньше минуты"
+    return f"~{round(seconds / 60)} мин"
+
+
+async def fetch_track(video_id: str, chat_id: int, reply_markup=None, user_id: int | None = None,
+                      on_wait=None) -> tuple[dict, Message | None]:
     """Скачивает трек и отправляет его в chat_id, сохраняет file_id в кэш.
 
     Возвращает (запись кэша, отправленное сообщение). Если трек уже в кэше
     (например, его только что скачал другой пользователь) — ничего не отправляет
     и возвращает (запись, None). Ошибки: TooLongError, TooBigError, TimeoutError,
-    yt_dlp DownloadError.
+    yt_dlp DownloadError, QueueFullError, UserQueueLimitError.
+
+    on_wait(место, секунды) — вызывается, пока трек ждёт своей очереди.
+    Таймаут DOWNLOAD_TIMEOUT считается от начала скачивания, а не от постановки в очередь.
     """
     lock = _video_locks[video_id]
     file_path = None
@@ -1744,11 +1778,32 @@ async def fetch_track(video_id: str, chat_id: int, reply_markup=None) -> tuple[d
             if cached:
                 return cached, None
 
-            started = time.monotonic()
             try:
-                file_path, info = await asyncio.wait_for(
-                    await downloader.add_task(video_id), DOWNLOAD_TIMEOUT
-                )
+                task = await downloader.add_task(video_id, user_id)
+            except (QueueFullError, UserQueueLimitError) as e:
+                if isinstance(e, QueueFullError):
+                    METRICS["queue_rejected"] += 1
+                raise
+            METRICS["max_queue_seen"] = max(METRICS["max_queue_seen"], downloader.pending)
+            try:
+                last_pos = None
+                while not task.started.is_set():
+                    pos = downloader.position(task)
+                    if on_wait and pos and pos != last_pos:
+                        last_pos = pos
+                        try:
+                            await on_wait(pos, downloader.eta(pos))
+                        except Exception:
+                            pass
+                    try:
+                        await asyncio.wait_for(task.started.wait(), 5)
+                    except TimeoutError:
+                        pass
+                started = time.monotonic()
+                file_path, info = await asyncio.wait_for(task.future, DOWNLOAD_TIMEOUT)
+            except asyncio.CancelledError:
+                downloader.cancel(task)   # больше не ждём — пусть очередь не тратит на него время
+                raise
             except Exception:
                 METRICS["download_failed"] += 1
                 raise
@@ -1792,6 +1847,10 @@ async def fetch_track(video_id: str, chat_id: int, reply_markup=None) -> tuple[d
 
 
 def download_error_text(error: Exception) -> str:
+    if isinstance(error, QueueFullError):
+        return "🔥 Сейчас очень много запросов — бот скачивает треки по очереди. Попробуйте через пару минут."
+    if isinstance(error, UserQueueLimitError):
+        return "⏳ У вас уже несколько треков в очереди — дождитесь их, и можно заказывать ещё."
     if isinstance(error, TooLongError):
         return f"❌ Слишком длинное видео или прямой эфир (лимит {MAX_DURATION // 60} мин)."
     if isinstance(error, TooBigError):
@@ -1820,10 +1879,17 @@ async def deliver_track(message: Message, user_id: int, video_id: str) -> bool |
     if await rate_limited(message, user_id, download_limiter, "загрузок"):
         return None
 
-    queue_note = f" (в очереди: {downloader.pending})" if downloader.pending else ""
-    status_msg = await message.answer(f"⏳ Скачиваю трек...{queue_note}")
+    status_msg = await message.answer("⏳ Скачиваю трек...")
+
+    async def on_wait(position: int, seconds: float):
+        await status_msg.edit_text(
+            f"⏳ Трек в очереди: вы {position}-й, ожидание {fmt_wait(seconds)}. "
+            "Пока ждёте — можно пользоваться ботом дальше."
+        )
+
     try:
-        cached, sent = await fetch_track(video_id, message.chat.id, track_keyboard(video_id))
+        cached, sent = await fetch_track(video_id, message.chat.id, track_keyboard(video_id),
+                                         user_id=user_id, on_wait=on_wait)
         if sent is None:  # успел скачать кто-то другой
             await send_cached_audio(message, cached)
         await add_to_history(user_id, video_id, cached["title"], cached["performer"])
@@ -1833,7 +1899,7 @@ async def deliver_track(message: Message, user_id: int, video_id: str) -> bool |
             pass
         return True
     except Exception as e:
-        if isinstance(e, (TooLongError, TooBigError)):
+        if isinstance(e, (TooLongError, TooBigError, QueueFullError, UserQueueLimitError)):
             pass
         elif isinstance(e, TimeoutError):
             logger.warning("download timeout for %s", video_id)
@@ -1971,7 +2037,14 @@ async def inline_chosen(chosen: ChosenInlineResult):
         await bot.edit_message_text(inline_message_id=msg_id, text="⏳ Слишком много загрузок. Попробуйте через минуту.")
         return
     try:
-        cached, sent = await fetch_track(video_id, STORAGE_CHAT_ID)
+        async def on_wait(position: int, seconds: float):
+            await bot.edit_message_text(
+                inline_message_id=msg_id,
+                text=f"⏳ Трек в очереди: {position}-й, ожидание {fmt_wait(seconds)}…",
+                reply_markup=_loading_keyboard(),
+            )
+
+        cached, sent = await fetch_track(video_id, STORAGE_CHAT_ID, user_id=user_id, on_wait=on_wait)
         if sent is not None:
             try:  # file_id остаётся рабочим и после удаления служебного сообщения
                 await sent.delete()
@@ -1989,7 +2062,7 @@ async def inline_chosen(chosen: ChosenInlineResult):
         await add_to_history(user_id, video_id, cached["title"], cached["performer"])
         await log_activity(user_id)
     except Exception as e:
-        if not isinstance(e, (TooLongError, TooBigError, TimeoutError)):
+        if not isinstance(e, (TooLongError, TooBigError, TimeoutError, QueueFullError, UserQueueLimitError)):
             logger.exception("inline download error for %s", video_id)
         try:
             await bot.edit_message_text(inline_message_id=msg_id, text=download_error_text(e))

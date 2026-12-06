@@ -1,6 +1,9 @@
 import asyncio
 import logging
+import math
 import os
+import time
+from collections import deque
 from pathlib import Path
 
 import yt_dlp
@@ -21,18 +24,39 @@ class TooLongError(Exception):
     """Видео длиннее MAX_DURATION или это прямой эфир."""
 
 
+class QueueFullError(Exception):
+    """Очередь загрузок переполнена — сейчас слишком много запросов."""
+
+
+class UserQueueLimitError(Exception):
+    """У пользователя уже слишком много треков в очереди."""
+
+
 class DownloadTask:
-    def __init__(self, video_id: str):
+    def __init__(self, video_id: str, user_id: int | None = None):
         self.video_id = video_id
+        self.user_id = user_id
         self.future: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.started = asyncio.Event()      # воркер взял задачу в работу
+        self.enqueued_at = time.monotonic()
 
 
 class Downloader:
-    """Асинхронная очередь загрузок с ограничением числа воркеров."""
+    """Асинхронная очередь загрузок с ограничением числа воркеров.
 
-    def __init__(self, max_workers: int = 2):
+    Честная очередь: у каждой задачи есть место в очереди и примерное время ожидания;
+    задачи, которых уже никто не ждёт (отменённые), пропускаются; длина очереди
+    и число задач одного пользователя ограничены.
+    """
+
+    def __init__(self, max_workers: int = 2, max_queue: int = 40, max_per_user: int = 3):
         self.max_workers = max_workers
+        self.max_queue = max_queue
+        self.max_per_user = max_per_user
         self.queue: asyncio.Queue = asyncio.Queue()
+        self._waiting: list[DownloadTask] = []           # ещё не начатые, по порядку
+        self._durations: deque[float] = deque(maxlen=50)  # сколько длится одна загрузка
+        self.active = 0
         self._workers: list[asyncio.Task] = []
         self._running = False
 
@@ -55,15 +79,51 @@ class Downloader:
         self._workers.clear()
         logger.info("Downloader stopped")
 
-    async def add_task(self, video_id: str) -> asyncio.Future:
-        """Future вернёт (путь к файлу, info-словарь yt-dlp)."""
-        task = DownloadTask(video_id)
+    async def add_task(self, video_id: str, user_id: int | None = None) -> DownloadTask:
+        """Ставит загрузку в очередь. task.future вернёт (путь к файлу, info yt-dlp).
+
+        QueueFullError — очередь переполнена; UserQueueLimitError — у пользователя уже
+        max_per_user задач в очереди.
+        """
+        if len(self._waiting) >= self.max_queue:
+            raise QueueFullError()
+        if user_id is not None and self.pending_for(user_id) >= self.max_per_user:
+            raise UserQueueLimitError()
+        task = DownloadTask(video_id, user_id)
+        self._waiting.append(task)
         await self.queue.put(task)
-        return task.future
+        return task
+
+    def cancel(self, task: DownloadTask):
+        """Задачу больше никто не ждёт: убрать из очереди (если ещё не начата)."""
+        if not task.future.done():
+            task.future.cancel()
+        if task in self._waiting:
+            self._waiting.remove(task)
+
+    def pending_for(self, user_id: int) -> int:
+        return sum(1 for t in self._waiting if t.user_id == user_id)
+
+    def position(self, task: DownloadTask) -> int:
+        """Место в очереди (1 — следующий). 0 — уже скачивается или не в очереди."""
+        try:
+            return self._waiting.index(task) + 1
+        except ValueError:
+            return 0
+
+    @property
+    def avg_duration(self) -> float:
+        return sum(self._durations) / len(self._durations) if self._durations else 15.0
+
+    def eta(self, position: int) -> float:
+        """Примерное ожидание в секундах до начала загрузки на этом месте очереди."""
+        if position <= 0:
+            return 0.0
+        return math.ceil(position / max(1, self.max_workers)) * self.avg_duration
 
     @property
     def pending(self) -> int:
-        return self.queue.qsize()
+        return len(self._waiting)
 
     @property
     def healthy(self) -> bool:
@@ -76,8 +136,18 @@ class Downloader:
             if item is None:
                 self.queue.task_done()
                 break
+            if item in self._waiting:
+                self._waiting.remove(item)
+            if item.future.cancelled():
+                # Пользователь не дождался (отмена, остановка плейлиста) — не тратим время
+                self.queue.task_done()
+                continue
+            item.started.set()
+            self.active += 1
+            started = time.monotonic()
             try:
                 result = await asyncio.to_thread(self._download_sync, item.video_id)
+                self._durations.append(time.monotonic() - started)
                 if item.future.cancelled():
                     # Бот перестал ждать (таймаут) — убираем скачанное, чтобы не копилось
                     self._cleanup(result)
@@ -89,6 +159,7 @@ class Downloader:
                 if not item.future.done():
                     item.future.set_exception(e)
             finally:
+                self.active -= 1
                 self.queue.task_done()
 
     @staticmethod
